@@ -423,10 +423,12 @@ async function run() {
 
   console.log('[3/4] Membuka browser Playwright Chromium (Stealth Mode)...');
   const browser = await chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
     headless: HEADLESS,
     args: [
       '--no-sandbox',
       '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
       '--disable-blink-features=AutomationControlled',
       '--disable-infobars',
       '--window-size=1366,860',

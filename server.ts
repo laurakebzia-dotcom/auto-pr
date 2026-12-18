@@ -186,6 +186,12 @@ setInterval(() => {
 let browserInstallPromise: Promise<string> | null = null;
 
 function findExistingChromiumExecutable(preferredRoot?: string): string | undefined {
+  const customExec =
+    process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || process.env.CHROMIUM_PATH;
+  if (customExec && fs.existsSync(customExec)) {
+    return customExec;
+  }
+
   if (!preferredRoot) {
     try {
       const defaultExec = chromium.executablePath();
@@ -213,8 +219,10 @@ function findExistingChromiumExecutable(preferredRoot?: string): string | undefi
 
   for (const root of candidateRoots) {
     if (!fs.existsSync(root)) continue;
-    const directShell = path.join(root, 'chrome-headless-shell-linux64', 'chrome-headless-shell');
-    if (fs.existsSync(directShell)) return directShell;
+    for (const directSub of ['chrome-headless-shell-linux64', 'chrome-headless-shell-linux-arm64']) {
+      const directShell = path.join(root, directSub, 'chrome-headless-shell');
+      if (fs.existsSync(directShell)) return directShell;
+    }
 
     let entries: string[] = [];
     try {
@@ -228,8 +236,10 @@ function findExistingChromiumExecutable(preferredRoot?: string): string | undefi
       .sort()
       .reverse();
     for (const dir of headlessShellDirs) {
-      const bin = path.join(root, dir, 'chrome-headless-shell-linux64', 'chrome-headless-shell');
-      if (fs.existsSync(bin)) return bin;
+      for (const sub of ['chrome-headless-shell-linux64', 'chrome-headless-shell-linux-arm64']) {
+        const bin = path.join(root, dir, sub, 'chrome-headless-shell');
+        if (fs.existsSync(bin)) return bin;
+      }
     }
 
     const chromiumDirs = entries
@@ -237,10 +247,10 @@ function findExistingChromiumExecutable(preferredRoot?: string): string | undefi
       .sort()
       .reverse();
     for (const dir of chromiumDirs) {
-      const bin64 = path.join(root, dir, 'chrome-linux64', 'chrome');
-      if (fs.existsSync(bin64)) return bin64;
-      const binLegacy = path.join(root, dir, 'chrome-linux', 'chrome');
-      if (fs.existsSync(binLegacy)) return binLegacy;
+      for (const sub of ['chrome-linux64', 'chrome-linux-arm64', 'chrome-linux']) {
+        const bin = path.join(root, dir, sub, 'chrome');
+        if (fs.existsSync(bin)) return bin;
+      }
     }
   }
 
