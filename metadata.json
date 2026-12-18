@@ -1,0 +1,6 @@
+{
+  "name": "PR.Social TikTok Task Runner",
+  "description": "Cookie login verifier, TikTok task console (Comment, Follow, Like), and Playwright worker script builder for PR.Social.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
