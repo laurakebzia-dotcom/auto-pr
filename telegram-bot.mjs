@@ -80,6 +80,8 @@ const USER_AGENT =
 
 const FOLLOW_ONLY_ACTION = 'follow';
 const MAX_CONSECUTIVE_ACTION_BLOCKED = 3;
+const WITHDRAW_MIN_USD = 0.1;
+const WITHDRAW_CONFIRM_TIMEOUT_MS = 5 * 60 * 1000;
 const RETRYABLE_START_CODES = new Set(['SLOTS_TAKEN', 'DRIP_COOLDOWN', 'ALREADY_CLAIMED', 'NOT_FOUND']);
 
 function clampDelay(sec) {
@@ -725,12 +727,19 @@ function loadProfileCookies(p) {
   const prRaw = readTrimmedFile(p.prFile);
   const igRaw = readTrimmedFile(p.igFile);
   const proxyRaw = readTrimmedFile(p.proxyFile);
+  const walletRaw = readTrimmedFile(p.walletFile);
   return {
     prRaw,
     igRaw,
     proxyRaw,
+    walletRaw,
     proxy: parseProxyUrl(proxyRaw),
     prHeader: prRaw ? parseCookieHeader(prRaw, ['pr.social']) : '',
+    prList: prRaw
+      ? parseCookieArray(prRaw, '.pr.social').filter(
+          (c) => !c.domain || c.domain.toLowerCase().includes('pr.social')
+        )
+      : [],
     igHeader: igRaw ? parseCookieHeader(igRaw, ['instagram.com']) : '',
     igList: igRaw
       ? parseCookieArray(igRaw, '.instagram.com').filter(
@@ -738,6 +747,455 @@ function loadProfileCookies(p) {
         )
       : [],
   };
+}
+
+// =============================================================================
+// Multi-Profile Withdraw Helper (PR.Social USDT BEP20 with Telegram Confirm)
+// =============================================================================
+
+const pendingWithdraws = new Map();
+
+function isValidBep20Address(addr) {
+  return /^0x[a-fA-F0-9]{40}$/.test(String(addr || '').trim());
+}
+
+function floorTwoDecimals(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 0;
+  return Math.floor((n + 1e-9) * 100) / 100;
+}
+
+function maskWallet(addr) {
+  const s = String(addr || '').trim();
+  if (!isValidBep20Address(s)) return 'Belum diset (ikut PR.Social)';
+  return `${s.slice(0, 6)}...${s.slice(-4)}`;
+}
+
+function parseConfirmModalInfo(bodyText) {
+  const text = String(bodyText || '');
+  const amountMatch = text.match(/Amount[ \t\r\n]+(\$?[\d.,]+)/i);
+  const receiveMatch = text.match(/You receive[ \t\r\n]+([\d.,]+\s*USDT)/i);
+  const networkMatch = text.match(/Network[ \t\r\n]+([^\n]+)/i);
+  const feeMatch = text.match(/Fee[ \t\r\n]+(\$?[\d.,]+)/i);
+  // Wallet address may wrap across two lines on mobile viewport (e.g. 0x... \n ...e4)
+  const compactAddrMatch = text.match(/Your address[ \t\r\n]+([\s\S]{10,120}?)(?:\s+Fee\b|\s+Every request\b)/i);
+  let address = '';
+  if (compactAddrMatch) {
+    const cleaned = compactAddrMatch[1].replace(/\s+/g, '');
+    const exact = cleaned.match(/0x[a-fA-F0-9]{40}/);
+    address = exact ? exact[0] : cleaned;
+  } else {
+    const fallbackAddr = text.replace(/\s+/g, '').match(/0x[a-fA-F0-9]{40}/);
+    if (fallbackAddr) address = fallbackAddr[0];
+  }
+  return {
+    amount: amountMatch ? amountMatch[1].trim() : '',
+    receive: receiveMatch ? receiveMatch[1].trim() : '',
+    network: networkMatch ? networkMatch[1].trim() : '',
+    address,
+    fee: feeMatch ? feeMatch[1].trim() : '',
+  };
+}
+
+async function closePendingWithdraw(token) {
+  const entry = pendingWithdraws.get(token);
+  if (!entry) return;
+  pendingWithdraws.delete(token);
+  if (entry.timer) clearTimeout(entry.timer);
+  const p = profiles.get(entry.profileName);
+  if (p) p.withdrawInProgress = false;
+  if (entry.context) {
+    await entry.context.close().catch(() => {});
+  }
+  if (entry.dedicated) {
+    await entry.dedicated.close().catch(() => {});
+  }
+}
+
+async function closePendingWithdrawsForProfile(profileName) {
+  for (const [token, entry] of Array.from(pendingWithdraws.entries())) {
+    if (entry.profileName === profileName) {
+      await closePendingWithdraw(token);
+    }
+  }
+}
+
+async function cleanupAllPendingWithdraws() {
+  for (const token of Array.from(pendingWithdraws.keys())) {
+    await closePendingWithdraw(token);
+  }
+}
+
+async function prepareProfileWithdraw(p, customAmountRaw = null) {
+  if (p.withdrawInProgress) {
+    await notify(`[${p.name}] Proses withdraw masih menunggu konfirmasi / sedang berjalan.`);
+    return;
+  }
+
+  await closePendingWithdrawsForProfile(p.name);
+  const cookies = loadProfileCookies(p);
+  if (!cookies.prHeader || cookies.prList.length === 0) {
+    await notify(`[${p.name}] Cookies PR.Social belum diisi. Jalankan /setpr ${p.name}`);
+    return;
+  }
+
+  let parsedCustom = null;
+  if (customAmountRaw != null && String(customAmountRaw).trim() !== '') {
+    parsedCustom = Number(String(customAmountRaw).replace(',', '.').replace('$', ''));
+    if (!Number.isFinite(parsedCustom) || parsedCustom < WITHDRAW_MIN_USD) {
+      await notify(`[${p.name}] Nominal withdraw tidak valid. Minimal $${WITHDRAW_MIN_USD.toFixed(2)}.`);
+      return;
+    }
+  }
+
+  p.withdrawInProgress = true;
+  let context = null;
+  let dedicated = null;
+  let keptPending = false;
+
+  try {
+    const check = await verifyLogins(cookies);
+    if (!check.prOk) {
+      await notify(`[${p.name}] Gagal cek PR.Social: ${check.errors.join(' | ') || 'Cookie expired'}`);
+      return;
+    }
+    const rawBalance = Number(check.prBalance ?? 0);
+    const maxAmount = floorTwoDecimals(rawBalance);
+    if (!Number.isFinite(rawBalance) || maxAmount < WITHDRAW_MIN_USD) {
+      await notify(
+        `[${p.name}] Saldo belum cukup untuk withdraw.\nSaldo saat ini: $${rawBalance.toFixed(4)}\nMinimal withdraw: $${WITHDRAW_MIN_USD.toFixed(2)}`
+      );
+      return;
+    }
+
+    const targetAmount = parsedCustom != null ? floorTwoDecimals(parsedCustom) : maxAmount;
+    if (targetAmount > maxAmount) {
+      await notify(
+        `[${p.name}] Nominal $${targetAmount.toFixed(2)} melebihi saldo bisa ditarik ($${maxAmount.toFixed(2)}).`
+      );
+      return;
+    }
+
+    await notify(`⏳ [${p.name}] Membuka pr.social/wallet untuk menyiapkan preview withdraw $${targetAmount.toFixed(2)}...`);
+
+    let targetBrowser;
+    if (cookies.proxy) {
+      const executablePath = await ensureChromiumExecutable();
+      dedicated = await chromium.launch({
+        executablePath,
+        headless: HEADLESS,
+        args: LAUNCH_ARGS,
+        proxy: cookies.proxy,
+      });
+      targetBrowser = dedicated;
+    } else {
+      targetBrowser = await getSharedBrowser();
+    }
+
+    context = await targetBrowser.newContext({
+      userAgent: USER_AGENT,
+      viewport: { width: 430, height: 900 },
+      locale: 'en-US',
+      timezoneId: 'Asia/Jakarta',
+      deviceScaleFactor: 1,
+      hasTouch: false,
+      extraHTTPHeaders: { 'Accept-Language': 'en-US,en;q=0.9,id;q=0.8' },
+    });
+
+    await context.addCookies(toPlaywrightCookies(cookies.prList, '.pr.social'));
+    const page = await context.newPage();
+    page.setDefaultTimeout(25000);
+
+    await page.goto('https://pr.social/wallet', { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await sleep(3500);
+
+    const initialUrl = page.url().toLowerCase();
+    const initialBody = await page.locator('body').innerText().catch(() => '');
+    if (
+      initialUrl.includes('/login') ||
+      initialUrl.includes('/signin') ||
+      (/sign in|log in/i.test(initialBody) && !/wallet|balance|withdraw/i.test(initialBody))
+    ) {
+      const shot = await captureSafeScreenshot(page);
+      await sendPhoto(
+        shot,
+        `🚨 [${p.name}] Sesi PR.Social perlu login ulang untuk Withdraw. Kirim /setpr ${p.name}`
+      );
+      return;
+    }
+
+    const confirmBtnLocator = page.getByRole('button', { name: /confirm withdrawal/i }).first();
+    let confirmVisible = await confirmBtnLocator.isVisible().catch(() => false);
+
+    if (!confirmVisible) {
+      // Fill wallet address only if input is empty and user saved a verified wallet via /setwallet
+      if (isValidBep20Address(cookies.walletRaw)) {
+        const addrInput = page
+          .locator('input[placeholder*="0x" i], input[name*="address" i], input[id*="address" i]')
+          .first();
+        if (await addrInput.isVisible().catch(() => false)) {
+          const curVal = String((await addrInput.inputValue().catch(() => '')) || '').trim();
+          if (!curVal) {
+            await addrInput.fill(cookies.walletRaw).catch(() => {});
+            await sleep(400);
+          }
+        }
+      }
+
+      // Fill amount input (or press Max/All when withdrawing full balance)
+      const amtInput = page
+        .locator('input[type="number"], input[inputmode="decimal"], input[name*="amount" i], input[id*="amount" i]')
+        .first();
+      if (await amtInput.isVisible().catch(() => false)) {
+        if (parsedCustom == null) {
+          const maxBtn = page.getByRole('button', { name: /^(max|all|100%)$/i }).first();
+          if (await maxBtn.isVisible().catch(() => false)) {
+            await maxBtn.click({ timeout: 5000 }).catch(() => {});
+            await sleep(500);
+          }
+          const afterMaxVal = String((await amtInput.inputValue().catch(() => '')) || '').trim();
+          if (!afterMaxVal || Number(afterMaxVal) < WITHDRAW_MIN_USD) {
+            await amtInput.fill(targetAmount.toFixed(2)).catch(() => {});
+          }
+        } else {
+          await amtInput.fill(targetAmount.toFixed(2)).catch(() => {});
+        }
+        await sleep(500);
+      }
+
+      // Try clicking Withdraw / Continue / Next / Request withdrawal button to open Check & confirm modal
+      const stepBtnCandidates = [
+        page.getByRole('button', { name: /^withdraw$/i }).first(),
+        page.getByRole('button', { name: /withdraw now|request withdrawal|continue|next|proceed/i }).first(),
+      ];
+      for (const btn of stepBtnCandidates) {
+        if (await btn.isVisible().catch(() => false)) {
+          const disabled = await btn.isDisabled().catch(() => false);
+          if (!disabled) {
+            await btn.click({ timeout: 8000 }).catch(() => {});
+            await sleep(2500);
+            confirmVisible = await confirmBtnLocator.isVisible().catch(() => false);
+            if (confirmVisible) break;
+          }
+        }
+      }
+
+      // If still not visible (e.g. second step after clicking Withdraw on summary), try once more
+      if (!confirmVisible) {
+        const retryBtn = page
+          .getByRole('button', { name: /withdraw|continue|next|review|confirm/i })
+          .first();
+        if (await retryBtn.isVisible().catch(() => false)) {
+          const btnText = String((await retryBtn.innerText().catch(() => '')) || '').trim();
+          if (!/confirm withdrawal/i.test(btnText)) {
+            const disabled = await retryBtn.isDisabled().catch(() => false);
+            if (!disabled) {
+              await retryBtn.click({ timeout: 8000 }).catch(() => {});
+              await sleep(2500);
+            }
+          }
+        }
+        confirmVisible = await confirmBtnLocator.isVisible().catch(() => false);
+      }
+    }
+
+    const bodyText = await page.locator('body').innerText().catch(() => '');
+    const modal = parseConfirmModalInfo(bodyText);
+    const shot = await captureSafeScreenshot(page);
+
+    if (!confirmVisible) {
+      await sendPhoto(
+        shot,
+        [
+          `⚠️ [${p.name}] Belum sampai layar "Confirm withdrawal" di pr.social/wallet.`,
+          `Saldo terdeteksi: $${rawBalance.toFixed(4)}`,
+          `Cek screenshot di atas (mungkin ada request pending 5 menit, alamat belum diset di web, atau perlu verifikasi).`,
+          bodyText ? `\nCuplikan: ${bodyText.replace(/\s+/g, ' ').slice(0, 260)}` : '',
+        ].join('\n')
+      );
+      return;
+    }
+
+    // Strict wallet mismatch protection when user configured /setwallet
+    if (isValidBep20Address(cookies.walletRaw) && modal.address) {
+      if (modal.address.toLowerCase() !== cookies.walletRaw.trim().toLowerCase()) {
+        await sendPhoto(
+          shot,
+          [
+            `🚨 [${p.name}] WITHDRAW DIBATALKAN OTOMATIS (ALAMAT BERBEDA!)`,
+            `Di PR.Social: ${modal.address}`,
+            `Target /setwallet: ${cookies.walletRaw.trim()}`,
+            `Perbaiki alamat wallet dulu demi keamanan dana Anda.`,
+          ].join('\n'),
+          true
+        );
+        return;
+      }
+    }
+
+    const token = crypto.randomBytes(4).toString('hex');
+    const timer = setTimeout(() => {
+      if (pendingWithdraws.has(token)) {
+        void closePendingWithdraw(token);
+        void notify(`⌛ [${p.name}] Preview withdraw kedaluwarsa (5 menit) dan dibatalkan otomatis.`);
+      }
+    }, WITHDRAW_CONFIRM_TIMEOUT_MS);
+
+    pendingWithdraws.set(token, {
+      token,
+      profileName: p.name,
+      page,
+      context,
+      dedicated,
+      amountLabel: modal.amount || `$${targetAmount.toFixed(2)}`,
+      receiveLabel: modal.receive || `${targetAmount.toFixed(2)} USDT`,
+      networkLabel: modal.network || 'BNB Smart Chain (BEP20)',
+      address: modal.address || cookies.walletRaw || '-',
+      feeLabel: modal.fee || '$0.00',
+      expectedWallet: isValidBep20Address(cookies.walletRaw) ? cookies.walletRaw.trim().toLowerCase() : '',
+      timer,
+    });
+    keptPending = true;
+
+    const caption = [
+      `💸 [${p.name}] KONFIRMASI WITHDRAW`,
+      `Amount: ${modal.amount || `$${targetAmount.toFixed(2)}`}`,
+      `Receive: ${modal.receive || `${targetAmount.toFixed(2)} USDT`}`,
+      `Network: ${modal.network || 'BNB Smart Chain (BEP20)'}`,
+      `Address: ${modal.address || '(cek screenshot)'}`,
+      `Fee: ${modal.fee || '$0.00'}`,
+      ``,
+      `Klik Konfirmasi dalam 5 menit untuk menekan "Confirm withdrawal".`,
+    ].join('\n');
+
+    await sendPhoto(shot, caption, false, {
+      inline_keyboard: [
+        [
+          { text: '✅ Konfirmasi Withdraw', callback_data: `wdok:${token}` },
+          { text: '❌ Batal', callback_data: `wdcancel:${token}` },
+        ],
+      ],
+    });
+    log(`Preview withdraw siap (saldo $${targetAmount.toFixed(2)}, token ${token}).`, p.name);
+  } catch (err) {
+    log(`Gagal menyiapkan withdraw: ${err.message}`, p.name);
+    await notify(`⚠️ [${p.name}] Gagal membuka halaman withdraw: ${err.message}`);
+  } finally {
+    if (!keptPending) {
+      p.withdrawInProgress = false;
+      if (context) await context.close().catch(() => {});
+      if (dedicated) await dedicated.close().catch(() => {});
+    }
+  }
+}
+
+async function confirmProfileWithdraw(token) {
+  const entry = pendingWithdraws.get(token);
+  if (!entry) {
+    await notify('Konfirmasi withdraw sudah kedaluwarsa atau sudah diproses.');
+    return;
+  }
+  const p = profiles.get(entry.profileName);
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = null;
+
+  try {
+    const page = entry.page;
+    if (!page || page.isClosed()) {
+      await notify(`[${entry.profileName}] Halaman withdraw sudah tertutup. Silakan ulangi /withdraw ${entry.profileName}.`);
+      return;
+    }
+
+    const bodyBefore = await page.locator('body').innerText().catch(() => '');
+    const modalBefore = parseConfirmModalInfo(bodyBefore);
+    if (entry.expectedWallet && modalBefore.address && modalBefore.address.toLowerCase() !== entry.expectedWallet) {
+      const shot = await captureSafeScreenshot(page);
+      await sendPhoto(
+        shot,
+        `🚨 [${entry.profileName}] Dibatalkan sebelum klik: alamat di layar (${modalBefore.address}) tidak cocok dengan /setwallet!`
+      );
+      return;
+    }
+
+    const confirmBtn = page.getByRole('button', { name: /confirm withdrawal/i }).first();
+    if (!(await confirmBtn.isVisible().catch(() => false))) {
+      const shot = await captureSafeScreenshot(page);
+      await sendPhoto(shot, `⚠️ [${entry.profileName}] Tombol "Confirm withdrawal" tidak ditemukan lagi di layar.`);
+      return;
+    }
+
+    await confirmBtn.click({ timeout: 10000 });
+    await sleep(4500);
+
+    const bodyAfter = await page.locator('body').innerText().catch(() => '');
+    const resultShot = await captureSafeScreenshot(page);
+    const looksOk = /submitted|pending|held|requested|processing|success|in turn|5 min|withdrawal/i.test(bodyAfter);
+
+    if (p) {
+      p.state.stats.lastWithdrawAt = `${nowTimeStr()} (${entry.amountLabel})`;
+      p.wdAlertBalance = 0;
+      saveProfileState(p);
+    }
+    log(`Confirm withdrawal diklik (${entry.amountLabel} -> ${entry.address}).`, entry.profileName);
+
+    await sendPhoto(
+      resultShot,
+      [
+        looksOk
+          ? `✅ [${entry.profileName}] REQUEST WITHDRAW TERKIRIM!`
+          : `ℹ️ [${entry.profileName}] Tombol Confirm withdrawal sudah diklik — cek screenshot di atas:`,
+        `Amount: ${entry.amountLabel} | Receive: ${entry.receiveLabel}`,
+        `Network: ${entry.networkLabel}`,
+        `Address: ${entry.address}`,
+        `Catatan: PR.Social biasanya menahan request selama 5 menit sebelum diproses.`,
+      ].join('\n'),
+      true
+    );
+  } catch (err) {
+    log(`Error konfirmasi withdraw: ${err.message}`, entry.profileName);
+    await notify(`⚠️ [${entry.profileName}] Error saat konfirmasi withdraw: ${err.message}`);
+  } finally {
+    await closePendingWithdraw(token);
+  }
+}
+
+async function cancelProfileWithdraw(token) {
+  const entry = pendingWithdraws.get(token);
+  if (!entry) {
+    await notify('Request withdraw sudah tidak aktif.');
+    return;
+  }
+  const name = entry.profileName;
+  await closePendingWithdraw(token);
+  await notify(`❌ [${name}] Withdraw dibatalkan.`);
+}
+
+async function checkAutoWithdrawAlert(p, cookies) {
+  const target = Number(p.state.autoWithdrawMin || 0);
+  if (!Number.isFinite(target) || target < WITHDRAW_MIN_USD) return;
+  if (p.withdrawInProgress) return;
+  const now = Date.now();
+  if (now - (p.lastWdCheckAt || 0) < 10 * 60 * 1000) return;
+  p.lastWdCheckAt = now;
+  try {
+    const me = await prFetch('/api/auth/me', cookies.prHeader);
+    const bal = Number(me.data?.user?.balance ?? me.data?.user?.wallet_balance ?? me.data?.user?.money ?? 0);
+    if (bal < target) {
+      p.wdAlertBalance = 0;
+      return;
+    }
+    if (p.wdAlertBalance && bal < p.wdAlertBalance + target * 0.5) return;
+    p.wdAlertBalance = bal;
+    await notify(
+      `💰 [${p.name}] Saldo sudah mencapai $${bal.toFixed(4)} (target ≥ $${target.toFixed(2)})!\nTekan tombol di bawah untuk preview & konfirmasi Withdraw.`,
+      false,
+      {
+        inline_keyboard: [[{ text: `💸 Withdraw ${p.name}`, callback_data: `pwd:${p.name}` }]],
+      }
+    );
+  } catch {
+    // ignore transient balance check failure
+  }
 }
 
 async function getOrCreateProfilePage(p, cookies) {
@@ -1143,12 +1601,14 @@ let isShuttingDown = false;
 function defaultProfileState() {
   return {
     autoRunning: AUTO_START_ENV,
+    autoWithdrawMin: 0,
     stats: {
       completed: 0,
       failed: 0,
       skipped: 0,
       earnedUsd: 0,
       lastTaskAt: null,
+      lastWithdrawAt: null,
       lastError: null,
     },
   };
@@ -1161,6 +1621,7 @@ function loadProfileState(stateFile) {
       const def = defaultProfileState();
       return {
         autoRunning: typeof parsed.autoRunning === 'boolean' ? parsed.autoRunning : def.autoRunning,
+        autoWithdrawMin: Number.isFinite(Number(parsed.autoWithdrawMin)) ? Number(parsed.autoWithdrawMin) : 0,
         stats: { ...def.stats, ...(parsed.stats || {}) },
       };
     }
@@ -1184,6 +1645,7 @@ function createProfileRunner(name, opts = {}) {
   const prFile = opts.prFile || path.join(dir, 'cookies-pr.json');
   const igFile = opts.igFile || path.join(dir, 'cookies-instagram.json');
   const proxyFile = opts.proxyFile || path.join(dir, 'proxy.txt');
+  const walletFile = opts.walletFile || path.join(dir, 'wallet.txt');
   const stateFile = opts.stateFile || path.join(dir, 'state.json');
 
   const runner = {
@@ -1192,6 +1654,7 @@ function createProfileRunner(name, opts = {}) {
     prFile,
     igFile,
     proxyFile,
+    walletFile,
     stateFile,
     state: loadProfileState(stateFile),
     context: null,
@@ -1203,6 +1666,9 @@ function createProfileRunner(name, opts = {}) {
     currentTaskLabel: 'Idle',
     consecutiveActionBlocked: 0,
     stopRequested: false,
+    withdrawInProgress: false,
+    lastWdCheckAt: 0,
+    wdAlertBalance: 0,
     skippedUntil: new Map(),
     digestCompletedSince: 0,
     loopRunning: false,
@@ -1453,6 +1919,7 @@ async function runProfileLoop(p) {
             `✅ [${p.name}] #${currentOrder.order_id} Follow +$${Number(currentOrder.reward || 0).toFixed(4)} | Total: ${p.state.stats.completed} ($${p.state.stats.earnedUsd.toFixed(4)})`
           );
         }
+        await checkAutoWithdrawAlert(p, cookies);
       } catch (taskErr) {
         const errCode = taskErr.code || '';
         const errMsg = taskErr.message || String(taskErr);
@@ -1606,11 +2073,14 @@ function getMainKeyboard() {
         { text: '💰 Cek Saldo', callback_data: 'cmd:balanceall' },
       ],
       [
+        { text: '💸 Withdraw Semua', callback_data: 'cmd:wdall' },
         { text: `🔔 Notif: ${globalState.notifyEachTask ? 'ON' : 'OFF'}`, callback_data: 'toggle:notify' },
-        { text: `🌀 Warm-Up: ${globalState.warmupEnabled ? 'ON' : 'OFF'}`, callback_data: 'toggle:warmup' },
       ],
       [
+        { text: `🌀 Warm-Up: ${globalState.warmupEnabled ? 'ON' : 'OFF'}`, callback_data: 'toggle:warmup' },
         { text: '📝 Log Terakhir', callback_data: 'cmd:log' },
+      ],
+      [
         { text: '♻️ Restart Browser', callback_data: 'cmd:recycle' },
       ],
     ],
@@ -1627,6 +2097,7 @@ function getProfilesKeyboard() {
       },
       { text: '📸', callback_data: `pscreen:${p.name}` },
       { text: '💰', callback_data: `pbal:${p.name}` },
+      { text: '💸', callback_data: `pwd:${p.name}` },
     ]);
   }
   rows.push([{ text: '⬅️ Kembali ke Menu', callback_data: 'cmd:status' }]);
@@ -1662,16 +2133,18 @@ async function notify(text, withMenu = false, customMarkup = null) {
   await tgCall('sendMessage', payload);
 }
 
-async function sendPhoto(jpegBuffer, caption, withMenu = false) {
+async function sendPhoto(jpegBuffer, caption, withMenu = false, customMarkup = null) {
   if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID || !jpegBuffer) {
-    if (caption) await notify(caption, withMenu);
+    if (caption) await notify(caption, withMenu, customMarkup);
     return;
   }
   try {
     const form = new FormData();
     form.append('chat_id', TELEGRAM_CHAT_ID);
     form.append('caption', String(caption || '').slice(0, 1000));
-    if (withMenu) {
+    if (customMarkup) {
+      form.append('reply_markup', JSON.stringify(customMarkup));
+    } else if (withMenu) {
       form.append('reply_markup', JSON.stringify(getMainKeyboard()));
     }
     form.append('photo', new Blob([new Uint8Array(jpegBuffer)], { type: 'image/jpeg' }), 'screen.jpg');
@@ -1683,12 +2156,12 @@ async function sendPhoto(jpegBuffer, caption, withMenu = false) {
         body: form,
         signal: controller.signal,
       });
-      if (!res.ok) await notify(caption, withMenu);
+      if (!res.ok) await notify(caption, withMenu, customMarkup);
     } finally {
       clearTimeout(timer);
     }
   } catch {
-    await notify(caption, withMenu);
+    await notify(caption, withMenu, customMarkup);
   }
 }
 
@@ -1713,10 +2186,13 @@ async function sendProfileBalance(p) {
       taskCountText = 'error';
     }
   }
+  const wdMin = Number(p.state.autoWithdrawMin || 0);
   const lines = [
     `[${p.name}] CEK AKUN & SALDO`,
     `PR.Social: ${check.prOk ? `OK (@${check.prUser})` : 'GAGAL'}`,
-    `Saldo: ${check.prBalance != null ? `$${check.prBalance}` : '-'}`,
+    `Saldo: ${check.prBalance != null ? `$${check.prBalance}` : '-'} (Min WD: $${WITHDRAW_MIN_USD.toFixed(2)})`,
+    `Wallet BEP20: ${maskWallet(cookies.walletRaw)}${wdMin >= WITHDRAW_MIN_USD ? ` | Reminder: $${wdMin.toFixed(2)}` : ''}`,
+    `WD Terakhir: ${p.state.stats.lastWithdrawAt || '-'}`,
     `Instagram: ${check.igOk ? `OK (@${check.igUsername})` : 'GAGAL'}`,
     `Match: ${check.accountsMatch ? 'COCOK' : 'BELUM COCOK'} | Antrean Follow: ${taskCountText}`,
     `Jaringan: ${maskProxy(cookies.proxyRaw)}`,
@@ -1790,7 +2266,20 @@ async function handleAction(actionKey, chatId) {
     return;
   }
 
+  if (actionKey === 'cmd:wdall') {
+    const list = Array.from(profiles.values());
+    if (list.length === 0) {
+      await notify('Belum ada profil.');
+      return;
+    }
+    for (const p of list) {
+      await prepareProfileWithdraw(p, null);
+    }
+    return;
+  }
+
   if (actionKey === 'cmd:recycle') {
+    await cleanupAllPendingWithdraws();
     await closeAllBrowsers();
     await notify('Semua browser di-restart untuk membebaskan RAM.', true);
     return;
@@ -1811,6 +2300,15 @@ async function handleAction(actionKey, chatId) {
   }
 
   const [prefix, pName] = actionKey.split(':');
+  if (prefix === 'wdok') {
+    await confirmProfileWithdraw(pName);
+    return;
+  }
+  if (prefix === 'wdcancel') {
+    await cancelProfileWithdraw(pName);
+    return;
+  }
+
   const p = profiles.get(pName);
   if (!p) return;
 
@@ -1834,6 +2332,8 @@ async function handleAction(actionKey, chatId) {
     else await sendPhoto(shot, `Screenshot [${p.name}] (${nowTimeStr()})`);
   } else if (prefix === 'pbal') {
     await notify(await sendProfileBalance(p), false, getProfilesKeyboard());
+  } else if (prefix === 'pwd') {
+    await prepareProfileWithdraw(p, null);
   }
 }
 
@@ -2054,6 +2554,71 @@ async function handleTelegramUpdate(update) {
       await notify(await sendProfileBalance(p), true);
       break;
     }
+    case '/withdraw':
+    case '/wd': {
+      if (!args[0] || args[0].toLowerCase() === 'all') {
+        await handleAction('cmd:wdall', chatId);
+        break;
+      }
+      const p = profiles.get(sanitizeProfileName(args[0]));
+      if (!p) {
+        await notify(`Profil "${args[0]}" tidak ditemukan. Cek /profiles.`);
+        break;
+      }
+      await prepareProfileWithdraw(p, args[1] || null);
+      break;
+    }
+    case '/setwallet': {
+      const name = sanitizeProfileName(args[0]);
+      const val = (args[1] || '').trim();
+      const p = profiles.get(name);
+      if (!p || !val) {
+        await notify('Gunakan: /setwallet <nama> 0xAlamatBEP20Anda  atau  /setwallet <nama> off');
+        break;
+      }
+      if (val.toLowerCase() === 'off' || val.toLowerCase() === 'clear') {
+        if (fs.existsSync(p.walletFile)) fs.unlinkSync(p.walletFile);
+        await notify(`Wallet pengaman profil "${p.name}" dihapus (akan mengikuti alamat tersimpan di PR.Social).`, true);
+        break;
+      }
+      if (!isValidBep20Address(val)) {
+        await notify('Format alamat BEP20 tidak valid. Harus diawali 0x diikuti 40 karakter hex.');
+        break;
+      }
+      writeSecureFile(p.walletFile, val);
+      await notify(`Wallet BEP20 profil "${p.name}" tersimpan: ${maskWallet(val)} (verifikasi otomatis aktif saat withdraw).`, true);
+      break;
+    }
+    case '/autowd': {
+      const name = sanitizeProfileName(args[0]);
+      const val = (args[1] || '').trim().toLowerCase();
+      const p = profiles.get(name);
+      if (!p || !val) {
+        await notify('Gunakan: /autowd <nama> 0.50  (reminder Telegram saat saldo ≥ $0.50)  atau  /autowd <nama> off');
+        break;
+      }
+      if (val === 'off' || val === '0') {
+        p.state.autoWithdrawMin = 0;
+        p.wdAlertBalance = 0;
+        saveProfileState(p);
+        await notify(`Reminder withdraw profil "${p.name}" dimatikan.`, true);
+        break;
+      }
+      const num = Number(val.replace(',', '.').replace('$', ''));
+      if (!Number.isFinite(num) || num < WITHDRAW_MIN_USD) {
+        await notify(`Nominal tidak valid. Minimal $${WITHDRAW_MIN_USD.toFixed(2)}.`);
+        break;
+      }
+      p.state.autoWithdrawMin = floorTwoDecimals(num);
+      p.wdAlertBalance = 0;
+      p.lastWdCheckAt = 0;
+      saveProfileState(p);
+      await notify(
+        `Reminder withdraw profil "${p.name}" diset ke ≥ $${p.state.autoWithdrawMin.toFixed(2)} (kirim tombol 1-tap konfirmasi, tidak pernah tarik tanpa persetujuan Anda).`,
+        true
+      );
+      break;
+    }
     case '/screen':
     case '/screenshot': {
       const p = args[0]
@@ -2119,6 +2684,9 @@ async function handleTelegramUpdate(update) {
           '/run [nama] - Mulai 1 / semua profil paralel',
           '/stop [nama] - Jeda 1 / semua profil',
           '/check [nama] - Cek saldo & login',
+          '/wd [nama] [nominal] - Withdraw USDT BEP20 (dgn konfirmasi)',
+          '/setwallet <nama> <0x...|off> - Set alamat BEP20 pengaman',
+          '/autowd <nama> <nominal|off> - Reminder saldo siap WD',
           '/screen [nama] - Screenshot layar IG',
           '/delay 8 - Jeda sukses (5-30d)',
           '/warmup on|off - Scroll beranda acak',
@@ -2173,6 +2741,7 @@ async function shutdown(signal) {
     saveProfileState(p);
   }
   saveGlobalState();
+  await cleanupAllPendingWithdraws();
   await closeAllBrowsers();
   await notify(`Bot VPS multi-profil dimatikan sementara (${signal}).`, false);
   process.exit(0);
