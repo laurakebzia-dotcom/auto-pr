@@ -423,6 +423,87 @@ async function verifyLogins(cookies) {
   return report;
 }
 
+function parseBreakInfo(payload, fallbackText = '') {
+  const code = String(payload?.code || '').toUpperCase();
+  const safeFallback = String(fallbackText || '').trim();
+  const fallbackIsJson = safeFallback.startsWith('{') || safeFallback.startsWith('[');
+  const readableText = [
+    fallbackIsJson ? '' : safeFallback,
+    payload?.error,
+    payload?.message,
+    payload?.reason,
+    payload?.title,
+    payload?.label,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const serializedPayload = typeof payload === 'object' && payload ? JSON.stringify(payload) : '';
+  const detectionText = `${safeFallback} ${readableText} ${serializedPayload}`;
+
+  const looksLikeBreak =
+    code === 'HOURLY_LIMIT' ||
+    code === 'IG_FIRST_FOLLOWS' ||
+    /hourly limit reached|a break to keep your accounts safe|\blimit reached\b/i.test(detectionText);
+
+  let waitSec = 0;
+
+  // 1. Direct numeric fields
+  const secVal = Number(payload?.wait_sec ?? payload?.waitSec ?? payload?.retry_after ?? payload?.retryAfter ?? 0);
+  if (Number.isFinite(secVal) && secVal > 0) waitSec = Math.max(waitSec, secVal);
+
+  const minVal = Number(payload?.wait_min ?? payload?.waitMin ?? 0);
+  if (Number.isFinite(minVal) && minVal > 0) waitSec = Math.max(waitSec, minVal * 60);
+
+  // 2. Timestamp fields
+  const tsRaw = payload?.until || payload?.reset_at || payload?.resume_at || payload?.next_at;
+  if (tsRaw) {
+    const parsedMs = typeof tsRaw === 'number' ? (tsRaw < 1e12 ? tsRaw * 1000 : tsRaw) : Date.parse(String(tsRaw));
+    if (Number.isFinite(parsedMs) && parsedMs > Date.now()) {
+      waitSec = Math.max(waitSec, (parsedMs - Date.now()) / 1000);
+    }
+  }
+
+  // 3. Human-readable text pattern like "Hourly limit reached: 50.26 min" or "50:15"
+  // Intentionally scans readableText only (not raw JSON keys like "wait_sec":1200).
+  const clockMatch = readableText.match(/limit reached[^0-9]{0,15}(\d{1,2}):(\d{2})/i);
+  if (clockMatch) {
+    waitSec = Math.max(waitSec, Number(clockMatch[1]) * 60 + Number(clockMatch[2]));
+  } else {
+    const numMatch = readableText.match(
+      /(?:hourly limit reached|limit reached|break|wait)[^0-9]{0,25}(\d+(?:[.,]\d+)?)\s*(min|mins|minute|minutes|menit|sec|secs|second|seconds|detik|hr|hrs|hour|hours|jam)?/i
+    );
+    if (numMatch) {
+      const num = Number(String(numMatch[1]).replace(',', '.'));
+      const unit = String(numMatch[2] || '').toLowerCase();
+      if (Number.isFinite(num) && num > 0) {
+        if (/^(hr|hrs|hour|hours|jam)$/.test(unit)) waitSec = Math.max(waitSec, num * 3600);
+        else if (/^(sec|secs|second|seconds|detik)$/.test(unit)) waitSec = Math.max(waitSec, num);
+        else if (unit || /limit reached/i.test(numMatch[0])) waitSec = Math.max(waitSec, num * 60);
+      }
+    }
+  }
+
+  // Also detect structured limits/breaks inside cabinet payload
+  const igLimitObj = payload?.limits?.instagram || payload?.breaks?.instagram || payload?.cooldowns?.instagram;
+  if (igLimitObj && typeof igLimitObj === 'object' && igLimitObj.active !== false && igLimitObj.reached !== false) {
+    const nested = parseBreakInfo(igLimitObj, readableText);
+    if (nested.isBreak) {
+      return {
+        isBreak: true,
+        waitSec: Math.max(waitSec, nested.waitSec, 60),
+        label: nested.label || 'Break PR.Social',
+      };
+    }
+  }
+
+  if (!looksLikeBreak) return { isBreak: false, waitSec: 0, label: '' };
+  return {
+    isBreak: true,
+    waitSec: waitSec > 0 ? Math.ceil(waitSec) : 300,
+    label: code || 'HOURLY_LIMIT',
+  };
+}
+
 async function fetchFollowTasks(prCookieHeader) {
   const cab = await prFetch('/api/cabinet/tasks', prCookieHeader);
   if (cab.status === 401) {
@@ -433,6 +514,8 @@ async function fetchFollowTasks(prCookieHeader) {
   if (!cab.ok || !cab.data?.ok) {
     throw new Error(cab.data?.error || `PR.Social HTTP ${cab.status}`);
   }
+
+  const cabBreak = parseBreakInfo(cab.data);
 
   const allRows = [];
   let page = 1;
@@ -454,6 +537,7 @@ async function fetchFollowTasks(prCookieHeader) {
     active: cab.data.active || null,
     cooldownSec: cab.data.cooldown_sec || 5,
     today: cab.data.today || null,
+    breakInfo: cabBreak,
     tasks: Array.from(uniqueMap.values()).filter(isFollowTask),
   };
 }
@@ -837,6 +921,136 @@ async function warmUpHomeFeed(p, page, reason = 'rutin') {
   }
 }
 
+function formatRemainingMin(ms) {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return m > 0 ? `${m}m ${s}d` : `${s}d`;
+}
+
+async function interruptibleSleep(p, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end && !p.stopRequested && p.state.autoRunning && !isShuttingDown) {
+    await sleep(Math.min(2000, end - Date.now()));
+  }
+}
+
+async function browseReelsBriefly(p, page, breakUntilMs) {
+  log('Break IG: membuka & scroll Reels...', p.name);
+  await page.goto('https://www.instagram.com/reels/', { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await sleep(randomBetween(2800, 4500));
+  const sec = await detectInstagramSecurityState(page);
+  if (sec.blocked) {
+    const err = new Error(sec.reason);
+    err.code = sec.code;
+    throw err;
+  }
+  const count = randomBetween(2, 5);
+  for (let i = 0; i < count; i++) {
+    if (Date.now() >= breakUntilMs || p.stopRequested || !p.state.autoRunning || isShuttingDown) break;
+    p.currentTaskLabel = `Break IG ${formatRemainingMin(breakUntilMs - Date.now())} (Reels ${i + 1}/${count})`;
+    await interruptibleSleep(p, randomBetween(8000, 20000));
+    if (Date.now() >= breakUntilMs || p.stopRequested || !p.state.autoRunning || isShuttingDown) break;
+    if (Math.random() < 0.7) {
+      await page.keyboard.press('ArrowDown').catch(() => {});
+    } else {
+      await page.mouse.wheel(0, randomBetween(650, 950)).catch(() => {});
+    }
+    await sleep(randomBetween(900, 1800));
+  }
+}
+
+async function browseExploreBriefly(p, page, breakUntilMs) {
+  log('Break IG: membuka Explore...', p.name);
+  await page.goto('https://www.instagram.com/explore/', { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await sleep(randomBetween(2500, 4200));
+  const sec = await detectInstagramSecurityState(page);
+  if (sec.blocked) {
+    const err = new Error(sec.reason);
+    err.code = sec.code;
+    throw err;
+  }
+  const scrolls = randomBetween(2, 4);
+  for (let i = 0; i < scrolls; i++) {
+    if (Date.now() >= breakUntilMs || p.stopRequested || !p.state.autoRunning || isShuttingDown) break;
+    p.currentTaskLabel = `Break IG ${formatRemainingMin(breakUntilMs - Date.now())} (Explore)`;
+    await page.mouse.wheel(0, randomBetween(300, 680)).catch(() => {});
+    await interruptibleSleep(p, randomBetween(3000, 6500));
+  }
+  // Occasionally open a random post/reel preview to mimic human curiosity
+  if (Date.now() < breakUntilMs && !p.stopRequested && Math.random() < 0.6) {
+    const posts = page.locator('a[href*="/p/"], a[href*="/reel/"]');
+    const cnt = await posts.count().catch(() => 0);
+    if (cnt > 0) {
+      const idx = randomBetween(0, Math.min(cnt - 1, 8));
+      await posts.nth(idx).click({ timeout: 5000 }).catch(() => {});
+      await interruptibleSleep(p, randomBetween(5000, 12000));
+      await page.keyboard.press('Escape').catch(() => {});
+    }
+  }
+}
+
+async function runHumanBreakSession(p, cookies, waitSec, reason = 'HOURLY_LIMIT') {
+  const bufferedSec = Math.max(60, Math.ceil(waitSec) + randomBetween(10, 25));
+  const breakUntilMs = Date.now() + bufferedSec * 1000;
+  const resumeClock = new Date(breakUntilMs).toLocaleTimeString('id-ID', {
+    timeZone: 'Asia/Jakarta',
+    hour12: false,
+  });
+
+  log(`Masuk mode BREAK (${reason}) selama ${(bufferedSec / 60).toFixed(1)} menit (selesai ~${resumeClock} WIB). IG tetap aktif!`, p.name);
+  await notify(
+    `☕ [${p.name}] Break PR.Social (${reason}): ${(bufferedSec / 60).toFixed(1)} menit.\nLanjut otomatis ~${resumeClock} WIB.\nSelama menunggu, sesi IG tetap aktif & santai scroll Reels, Beranda, dan Explore.`
+  );
+
+  try {
+    const page = await getOrCreateProfilePage(p, cookies);
+
+    while (Date.now() < breakUntilMs && !p.stopRequested && p.state.autoRunning && !isShuttingDown) {
+      const remainingMs = breakUntilMs - Date.now();
+      const pick = Math.random();
+
+      try {
+        if (pick < 0.45) {
+          await browseReelsBriefly(p, page, breakUntilMs);
+        } else if (pick < 0.78) {
+          p.currentTaskLabel = `Break IG ${formatRemainingMin(remainingMs)} (Beranda)`;
+          await warmUpHomeFeed(p, page, 'break santai');
+        } else {
+          await browseExploreBriefly(p, page, breakUntilMs);
+        }
+      } catch (err) {
+        if (/IG_CHALLENGE_REQUIRED|IG_LOGIN_REQUIRED/i.test(err.code || '')) {
+          const shot = await captureSafeScreenshot(page);
+          p.state.autoRunning = false;
+          saveProfileState(p);
+          await closeProfileContext(p);
+          await sendPhoto(
+            shot,
+            `🚨 [${p.name}] BERHENTI AMAN saat Break (${err.code}):\n${err.message}`,
+            true
+          );
+          return;
+        }
+        log(`Aktivitas break dilewati: ${err.message}`, p.name);
+      }
+
+      if (Date.now() >= breakUntilMs || p.stopRequested || !p.state.autoRunning || isShuttingDown) break;
+      const restMs = Math.min(breakUntilMs - Date.now(), randomBetween(25000, 75000));
+      p.currentTaskLabel = `Break IG ${formatRemainingMin(breakUntilMs - Date.now())} (Santai)`;
+      await interruptibleSleep(p, restMs);
+    }
+
+    if (!p.stopRequested && p.state.autoRunning && !isShuttingDown) {
+      log('Waktu break selesai! Kembali memindai tugas Follow...', p.name);
+      await notify(`✅ [${p.name}] Waktu break PR.Social selesai! Kembali menjalankan tugas Follow otomatis.`);
+    }
+  } catch (err) {
+    log(`Error sesi break: ${err.message}`, p.name);
+    await interruptibleSleep(p, Math.min(60000, Math.max(5000, breakUntilMs - Date.now())));
+  }
+}
+
 async function executeFollowAction(p, page, order) {
   const targetUrl = normalizeIgTargetUrl(order.target_url, order.target);
   if (!targetUrl) throw new Error('URL target Instagram kosong.');
@@ -1078,6 +1292,11 @@ async function runProfileLoop(p) {
       p.currentTaskLabel = 'Scan antrean Follow...';
       const queue = await fetchFollowTasks(cookies.prHeader);
 
+      if (queue.breakInfo?.isBreak && queue.breakInfo.waitSec >= 60) {
+        await runHumanBreakSession(p, cookies, queue.breakInfo.waitSec, queue.breakInfo.label);
+        continue;
+      }
+
       if (queue.active && queue.active.platform !== 'instagram') {
         const msg = `Ada tugas aktif non-Instagram (#${queue.active.order_id} ${queue.active.platform}). Selesaikan manual dulu.`;
         log(msg, p.name);
@@ -1111,6 +1330,7 @@ async function runProfileLoop(p) {
         const loginInfo = await verifyLogins(cookies);
         const socialAccountId = loginInfo.igSocialAccount?.id;
 
+        let didBreak = false;
         for (const next of candidates.slice(0, 10)) {
           if (p.stopRequested || isShuttingDown) break;
           log(`Mengambil Follow #${next.id} sisa=${next.left} reward=$${next.reward}`, p.name);
@@ -1136,15 +1356,16 @@ async function runProfileLoop(p) {
           const code = startRes.data?.code || '';
           log(`Gagal start #${next.id}: ${code || startRes.status} ${startRes.data?.error || ''}`, p.name);
 
+          const startBreak = parseBreakInfo(startRes.data, startRes.rawText);
+          if (startBreak.isBreak) {
+            didBreak = true;
+            await runHumanBreakSession(p, cookies, startBreak.waitSec, startBreak.label);
+            break;
+          }
+
           if (code === 'COOLDOWN') {
             const waitSec = Math.max(3, Number(startRes.data?.wait_sec || queue.cooldownSec || 5) + 1);
             p.currentTaskLabel = `Cooldown (${waitSec}d)`;
-            await sleep(waitSec * 1000);
-            continue;
-          }
-          if (code === 'HOURLY_LIMIT' || code === 'IG_FIRST_FOLLOWS') {
-            const waitSec = Math.max(30, Number(startRes.data?.wait_sec || 60) + 2);
-            p.currentTaskLabel = `Batas ${code} (${waitSec}d)`;
             await sleep(waitSec * 1000);
             continue;
           }
@@ -1164,7 +1385,7 @@ async function runProfileLoop(p) {
         }
 
         if (!currentOrder) {
-          if (p.state.autoRunning) {
+          if (!didBreak && p.state.autoRunning) {
             p.currentTaskLabel = `Menunggu tugas (${globalState.delaySec}d)`;
             await sleep(globalState.delaySec * 1000);
           }

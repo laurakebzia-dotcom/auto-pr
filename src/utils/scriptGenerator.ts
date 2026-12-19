@@ -360,6 +360,31 @@ async function warmUpHomeFeed(page) {
   }
 }
 
+async function runBreakBrowsing(page, waitSec) {
+  const endMs = Date.now() + Math.max(60, waitSec + 15) * 1000;
+  console.log(\`  -> Break PR.Social \${(waitSec / 60).toFixed(1)} menit: tetap aktif di IG (scroll Reels & Beranda)...\`);
+  while (Date.now() < endMs) {
+    try {
+      if (Math.random() < 0.55) {
+        await page.goto('https://www.instagram.com/reels/', { waitUntil: 'domcontentloaded', timeout: 30000 });
+        await sleep(randomBetween(2500, 4000));
+        await checkInstagramSafety(page);
+        for (let i = 0; i < randomBetween(2, 4) && Date.now() < endMs; i++) {
+          await sleep(Math.min(endMs - Date.now(), randomBetween(9000, 18000)));
+          await page.keyboard.press('ArrowDown').catch(() => {});
+        }
+      } else {
+        await warmUpHomeFeed(page);
+      }
+    } catch (err) {
+      if (/IG_CHALLENGE_REQUIRED|IG_LOGIN_REQUIRED/i.test(err.message)) throw err;
+    }
+    if (Date.now() < endMs) {
+      await sleep(Math.min(endMs - Date.now(), randomBetween(25000, 65000)));
+    }
+  }
+}
+
 async function run() {
   const prCookieHeader = toCookieHeader(PR_COOKIES_RAW, 'pr.social');
   const igCookieHeader = toCookieHeader(INSTAGRAM_COOKIES_RAW, 'instagram.com');
@@ -471,11 +496,16 @@ async function run() {
             await sleep(((startRes.data?.wait_sec || cooldownSec || 5) + 1) * 1000);
             continue;
           }
-          if (code === 'HOURLY_LIMIT' || code === 'IG_FIRST_FOLLOWS') {
-            const waitSec = Math.max(30, Number(startRes.data?.wait_sec || 60) + 2);
-            console.log(\`Batas sementara (\${code}), menunggu \${waitSec} detik lalu lanjut...\`);
-            await sleep(waitSec * 1000);
-            continue;
+          const errText = String(startRes.data?.error || startRes.data?.message || '');
+          if (code === 'HOURLY_LIMIT' || code === 'IG_FIRST_FOLLOWS' || /hourly limit reached|a break to keep your accounts safe/i.test(errText)) {
+            let waitSec = Number(startRes.data?.wait_sec || 0);
+            if (!waitSec && startRes.data?.wait_min) waitSec = Number(startRes.data.wait_min) * 60;
+            if (!waitSec) {
+              const m = errText.match(/(\d+(?:[.,]\d+)?)\s*(min|minute|minutes|menit)/i);
+              if (m) waitSec = Math.ceil(Number(m[1].replace(',', '.')) * 60);
+            }
+            await runBreakBrowsing(page, Math.max(60, waitSec || 300));
+            break;
           }
           if (code === 'DAILY_LIMIT') {
             console.log('Batas harian PR.Social tercapai. Worker berhenti.');

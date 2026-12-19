@@ -544,8 +544,15 @@ export default function App() {
         }
         if (code === 'HOURLY_LIMIT' || code === 'IG_FIRST_FOLLOWS') {
           setWaitingForTasks(true);
-          const waitSec = Math.max(30, Number(res.data?.waitSec || 60) + 2);
-          appendAutoLog(`Batas sementara PR.Social (${code}). Menunggu ${waitSec} detik sebelum lanjut otomatis...`);
+          let waitSec = Number(res.data?.waitSec || 0);
+          if (!waitSec && res.data?.error) {
+            const m = String(res.data.error).match(/(\d+(?:[.,]\d+)?)\s*(min|minute|minutes|menit)/i);
+            if (m) waitSec = Math.ceil(Number(m[1].replace(',', '.')) * 60);
+          }
+          waitSec = Math.max(30, waitSec + 15);
+          appendAutoLog(
+            `Break PR.Social (${code}): menunggu ${(waitSec / 60).toFixed(1)} menit sebelum lanjut otomatis...`
+          );
           await sleepWithCountdown(waitSec);
           continue;
         }
