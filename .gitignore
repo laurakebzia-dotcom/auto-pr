@@ -9,4 +9,6 @@ coverage/
 cookies-pr.json
 cookies-instagram.json
 bot-state.json
+bot-global-state.json
+profiles/
 
