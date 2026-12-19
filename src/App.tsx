@@ -144,16 +144,7 @@ export default function App() {
   const [totalInstagramTasks, setTotalInstagramTasks] = useState<number>(0);
   const [balance, setBalance] = useState<number | null>(null);
 
-  // All Instagram actions enabled by default ("buat semua tugas full otomatis")
-  const [filterActions, setFilterActions] = useState<{
-    comment: boolean;
-    follow: boolean;
-    like: boolean;
-  }>({
-    comment: true,
-    follow: true,
-    like: true,
-  });
+  const FOLLOW_ONLY_ACTIONS = ['follow'];
 
   const [taskActionBusy, setTaskActionBusy] = useState<number | null>(null);
   const [taskActionFeedback, setTaskActionFeedback] = useState<{
@@ -219,18 +210,9 @@ export default function App() {
     }
   }, [loopDelaySec]);
 
-  const selectedActionsList = useMemo(() => {
-    const arr: string[] = [];
-    if (filterActions.follow) arr.push('follow');
-    if (filterActions.like) arr.push('like');
-    if (filterActions.comment) arr.push('comment', 'comment_custom');
-    return arr;
-  }, [filterActions]);
-
   const generatedScript = useMemo(
     () =>
       generatePlaywrightWorkerScript({
-        actions: filterActions,
         headless,
         delayMs,
         maxTasksPerRun,
@@ -238,7 +220,7 @@ export default function App() {
         prCookiesRaw: prCookies,
         instagramCookiesRaw: instagramCookies,
       }),
-    [filterActions, headless, delayMs, maxTasksPerRun, embedCookies, prCookies, instagramCookies]
+    [headless, delayMs, maxTasksPerRun, embedCookies, prCookies, instagramCookies]
   );
 
   // Automatically verify login and load IG tasks when saved cookies exist or are pasted
@@ -303,7 +285,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           prCookies,
-          actions: overrideActions ?? selectedActionsList,
+          actions: overrideActions ?? FOLLOW_ONLY_ACTIONS,
         }),
       });
       if (!res.ok || !res.data?.ok) {
@@ -382,7 +364,7 @@ export default function App() {
           instagramCookies,
           orderId: task?.id,
           socialAccountId: approvedAcc?.id,
-          actions: selectedActionsList,
+          actions: FOLLOW_ONLY_ACTIONS,
           autoFallback: true,
         }),
       });
@@ -445,8 +427,7 @@ export default function App() {
     }
 
     setActiveTab('tasks');
-    const activeActions =
-      selectedActionsList.length > 0 ? selectedActionsList : ['follow', 'like', 'comment', 'comment_custom'];
+    const activeActions = FOLLOW_ONLY_ACTIONS;
     autoStopRef.current = false;
     setAutoRunning(true);
     setTaskActionFeedback(null);
@@ -1155,46 +1136,11 @@ export default function App() {
                     Loop Otomatis & Antrean Tugas Instagram
                   </h1>
                   <p className="mt-1 text-sm text-slate-600">
-                    Menjalankan seluruh tugas Instagram (Follow, Like, Comment) penuh otomatis dengan satu tombol, jeda custom 5–30 detik (default 8 detik) saat sukses, serta langsung lanjut jika gagal.
+                    Menjalankan tugas Instagram <strong>Follow saja</strong> penuh otomatis dengan satu tombol, jeda custom 5–30 detik (default 8 detik) saat sukses, serta langsung lanjut jika gagal.
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 self-start">
-                  <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
-                    {(
-                      [
-                        { key: 'follow', label: 'Follow' },
-                        { key: 'like', label: 'Like' },
-                        { key: 'comment', label: 'Comment' },
-                      ] as const
-                    ).map((item) => {
-                      const active = filterActions[item.key];
-                      return (
-                        <button
-                          key={item.key}
-                          type="button"
-                          onClick={() => {
-                            const next = { ...filterActions, [item.key]: !filterActions[item.key] };
-                            setFilterActions(next);
-                            if (prCookies.trim() && !autoRunning) {
-                              const nextActions: string[] = [];
-                              if (next.follow) nextActions.push('follow');
-                              if (next.like) nextActions.push('like');
-                              if (next.comment) nextActions.push('comment', 'comment_custom');
-                              void handleFetchTasks(nextActions);
-                            }
-                          }}
-                          className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                            active
-                              ? 'bg-white text-slate-900 shadow-xs'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          {item.label}
-                        </button>
-                      );
-                    })}
-                  </div>
 
                   <div className="inline-flex items-center gap-2 px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-700">
                     <Clock className="h-3.5 w-3.5 text-slate-500 shrink-0" />
@@ -1505,41 +1451,12 @@ export default function App() {
                   Script Worker Instagram (Playwright Node.js)
                 </h1>
                 <p className="mt-1 text-sm text-slate-600 max-w-3xl">
-                  Script ini menjalankan loop otomatis PR.Social untuk semua tugas Instagram{' '}
-                  <strong>Follow, Like, dan Comment</strong> dengan jeda custom 5–30 detik (default 8 detik) + jitter acak saat sukses, satu sesi browser persisten, gerakan kursor manusiawi, serta penghentian otomatis jika muncul challenge Instagram.
+                  Script ini menjalankan loop otomatis PR.Social khusus tugas Instagram{' '}
+                  <strong>Follow saja</strong> dengan jeda custom 5–30 detik (default 8 detik) + jitter acak saat sukses, satu sesi browser persisten, gerakan kursor manusiawi, serta penghentian otomatis jika muncul challenge Instagram.
                 </p>
               </div>
 
-              <div className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-4 gap-5">
-                <div>
-                  <span className="block text-xs font-medium text-slate-700 mb-2">
-                    Jenis Tugas Instagram
-                  </span>
-                  <div className="space-y-1.5 text-sm">
-                    {(
-                      [
-                        { key: 'follow', label: 'Follow Akun' },
-                        { key: 'like', label: 'Like Postingan' },
-                        { key: 'comment', label: 'Comment / Custom' },
-                      ] as const
-                    ).map((opt) => (
-                      <label key={opt.key} className="flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={filterActions[opt.key]}
-                          onChange={(e) =>
-                            setFilterActions((prev) => ({
-                              ...prev,
-                              [opt.key]: e.target.checked,
-                            }))
-                          }
-                          className="rounded border-slate-300 text-slate-900 focus:ring-slate-900"
-                        />
-                        <span className="text-xs text-slate-800">{opt.label}</span>
-                      </label>
-                    ))}
-                  </div>
-                </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-3 gap-5">
 
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-2">

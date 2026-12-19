@@ -1,9 +1,4 @@
 export interface WorkerConfig {
-  actions: {
-    comment: boolean;
-    follow: boolean;
-    like: boolean;
-  };
   headless: boolean;
   delayMs: number;
   maxTasksPerRun: number;
@@ -27,19 +22,7 @@ function safeJsonArrayString(raw: string, fallbackVarName: string): string {
 }
 
 export function generatePlaywrightWorkerScript(config: WorkerConfig): string {
-  const enabledActions: string[] = [];
-  if (config.actions.comment) {
-    enabledActions.push('comment', 'comment_custom');
-  }
-  if (config.actions.follow) {
-    enabledActions.push('follow');
-  }
-  if (config.actions.like) {
-    enabledActions.push('like');
-  }
-  if (enabledActions.length === 0) {
-    enabledActions.push('comment', 'comment_custom', 'follow', 'like');
-  }
+  const enabledActions = ['follow'];
 
   const prCookiesBlock = config.embedCookies
     ? safeJsonArrayString(config.prCookiesRaw, 'PR.Social')
@@ -50,7 +33,7 @@ export function generatePlaywrightWorkerScript(config: WorkerConfig): string {
     : `JSON.parse(fs.readFileSync(new URL('./cookies-instagram.json', import.meta.url), 'utf8'))`;
 
   return `/**
- * PR.Social -> Instagram Full-Auto Loop Worker (Follow, Like, Comment)
+ * PR.Social -> Instagram Full-Auto Loop Worker (Khusus Follow)
  * Dilengkapi Stealth Anti-Bot, Jeda Custom 5-30 Detik (Default 8 Detik) + Jitter Acak, dan Deteksi Challenge/Action Block.
  *
  * Cara menjalankan di komputer / VPS:
@@ -358,51 +341,7 @@ async function executeInstagramAction(page, taskInfo) {
     return null;
   }
 
-  if (action === 'like') {
-    const mainUnlike = page
-      .locator('svg[aria-label="Unlike"][width="24"], svg[aria-label="Batal Suka"][width="24"]')
-      .first();
-    const mainLike = page
-      .locator('svg[aria-label="Like"][width="24"], svg[aria-label="Suka"][width="24"]')
-      .first();
-    if ((await mainUnlike.count()) === 0) {
-      await mainLike.waitFor({ state: 'visible', timeout: 15000 });
-      const clickTarget = mainLike.locator('xpath=ancestor::*[@role="button" or self::button][1]');
-      await humanMoveAndClick(page, clickTarget);
-      await sleep(randomBetween(2200, 3600));
-    }
-    return null;
-  }
-
-  if (action === 'comment' || action === 'comment_custom') {
-    const commentText = (taskInfo.comment || '').trim();
-    if (!commentText) {
-      throw new Error('Teks komentar dari PR.Social kosong.');
-    }
-    const commentBox = page
-      .locator('textarea[aria-label*="Add a comment" i], textarea[placeholder*="Add a comment" i], textarea[placeholder*="Tambahkan komentar" i]')
-      .first();
-    await commentBox.waitFor({ state: 'visible', timeout: 15000 });
-    await humanMoveAndClick(page, commentBox);
-    await sleep(randomBetween(500, 1000));
-    for (const ch of commentText) {
-      await page.keyboard.type(ch, { delay: randomBetween(45, 115) });
-    }
-    await sleep(randomBetween(900, 1700));
-    const postBtn = page
-      .locator('form button[type="submit"], form div[role="button"]')
-      .filter({ hasText: /^(Post|Kirim)$/i })
-      .first();
-    if ((await postBtn.count()) > 0) {
-      await humanMoveAndClick(page, postBtn);
-    } else {
-      await page.keyboard.press('Enter');
-    }
-    await sleep(randomBetween(3200, 4800));
-    return await page.screenshot({ type: 'jpeg', quality: 82 });
-  }
-
-  throw new Error(\`Aksi tidak didukung: \${action}\`);
+  throw new Error(\`Hanya tugas Follow yang didukung (ditemukan: \${action})\`);
 }
 
 async function run() {
@@ -500,19 +439,9 @@ async function run() {
               action: next.action,
               target: next.target,
               target_url: startRes.data.target_url || startRes.data.task?.target_url,
-              comment:
-                startRes.data.completion?.assigned_comment ||
-                startRes.data.comment ||
-                startRes.data.task?.comment ||
-                '',
               send_after: startRes.data.send_after,
               submit_after_sec: startRes.data.submit_after_sec || 5,
-              site_check: Boolean(
-                siteKinds[\`instagram:\${next.action}\`] ||
-                  startRes.data.site_check ||
-                  next.action === 'follow' ||
-                  next.action === 'like'
-              ),
+              site_check: true,
             };
             break;
           }

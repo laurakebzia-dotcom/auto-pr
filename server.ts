@@ -13,7 +13,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-const ALLOWED_IG_ACTIONS = new Set(['comment', 'comment_custom', 'follow', 'like']);
+const ALLOWED_IG_ACTIONS = new Set(['follow']);
 
 interface RawCookie {
   name?: string;
@@ -665,13 +665,8 @@ async function startServer() {
       }
       const uniqueRows = Array.from(uniqueRowsMap.values());
 
-      const requestedActions =
-        Array.isArray(actions) && actions.length > 0
-          ? new Set(actions.filter((a: string) => ALLOWED_IG_ACTIONS.has(a)))
-          : ALLOWED_IG_ACTIONS;
-
       const filtered = uniqueRows
-        .filter((r) => r.platform === 'instagram' && requestedActions.has(r.action))
+        .filter((r) => r.platform === 'instagram' && r.action === 'follow')
         .map((r) => ({
           id: r.id,
           platform: r.platform,
@@ -762,10 +757,7 @@ async function startServer() {
         return;
       }
 
-      const requestedActions =
-        Array.isArray(actions) && actions.length > 0
-          ? new Set(actions.filter((a: string) => ALLOWED_IG_ACTIONS.has(a)))
-          : ALLOWED_IG_ACTIONS;
+      const requestedActions = new Set(['follow']);
 
       const RETRYABLE_START_CODES = new Set([
         'SLOTS_TAKEN',
@@ -877,7 +869,7 @@ async function startServer() {
       if (!activeOrderId && (autoFallback || !orderId)) {
         const canFallback = !orderId || RETRYABLE_START_CODES.has(lastErrCode);
         if (canFallback) {
-          logs.push('Memindai antrean tugas Instagram (Follow, Like, Comment)...');
+          logs.push('Memindai antrean tugas Follow Instagram...');
           let pagesCount = 1;
           for (let pageNum = 1; pageNum <= Math.min(pagesCount, 10) && !activeOrderId; pageNum++) {
             const listRes = await fetchJsonWithTimeout(
@@ -967,8 +959,7 @@ async function startServer() {
       const usesApiCheck = Boolean(
         siteKinds[`instagram:${action}`] ||
           startData.site_check ||
-          action === 'follow' ||
-          action === 'like'
+          action === 'follow'
       );
 
       if (!ALLOWED_IG_ACTIONS.has(action) || !targetUrl) {
@@ -1136,58 +1127,6 @@ async function startServer() {
           }
 
           logs.push(`Respon elemen Follow: "${beforeText}" -> "${afterText}"`);
-        } else if (action === 'like') {
-          // Only select the main post Like SVG (24x24, NOT 16x16 comment heart icons)
-          const mainUnlike = page
-            .locator('svg[aria-label="Unlike"][width="24"], svg[aria-label="Batal Suka"][width="24"]')
-            .first();
-          const mainLike = page
-            .locator('svg[aria-label="Like"][width="24"], svg[aria-label="Suka"][width="24"]')
-            .first();
-
-          if ((await mainUnlike.count()) > 0) {
-            logs.push('Postingan sudah berstatus Like (Unlike 24x24 terdeteksi).');
-          } else {
-            await mainLike.waitFor({ state: 'visible', timeout: 15000 });
-            const likeClickTarget = mainLike.locator('xpath=ancestor::*[@role="button" or self::button][1]');
-            await humanMoveAndClick(page, likeClickTarget);
-            await sleep(randomBetween(2200, 3600));
-            const likedNow = (await mainUnlike.count()) > 0;
-            logs.push(`Tombol Like (24x24) diklik. Terkonfirmasi Unlike=${likedNow}`);
-          }
-        } else if (action === 'comment' || action === 'comment_custom') {
-          if (!commentText) {
-            await cancelActiveOrder('EMPTY_COMMENT');
-            res.status(400).json({ ok: false, error: 'Teks komentar dari PR.Social kosong.', logs });
-            return;
-          }
-
-          const commentBox = page
-            .locator(
-              'textarea[aria-label*="Add a comment" i], textarea[placeholder*="Add a comment" i], textarea[placeholder*="Tambahkan komentar" i]'
-            )
-            .first();
-          await commentBox.waitFor({ state: 'visible', timeout: 15000 });
-          await humanMoveAndClick(page, commentBox);
-          await sleep(randomBetween(500, 1100));
-
-          for (const ch of commentText) {
-            await page.keyboard.type(ch, { delay: randomBetween(45, 115) });
-          }
-          await sleep(randomBetween(900, 1800));
-
-          const postBtn = page
-            .locator('form button[type="submit"], form div[role="button"]')
-            .filter({ hasText: /^(Post|Kirim)$/i })
-            .first();
-          if ((await postBtn.count()) > 0) {
-            await humanMoveAndClick(page, postBtn);
-          } else {
-            await page.keyboard.press('Enter');
-          }
-          await sleep(randomBetween(3200, 4800));
-          logs.push(`Komentar dikirim: "${commentText}"`);
-          shotBuffer = await page.screenshot({ type: 'jpeg', quality: 82 });
         }
 
         // Respect PR.Social minimum timer before sending check/submission

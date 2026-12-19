@@ -5,7 +5,7 @@ WORKDIR /app
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 COPY package.json ./
-RUN npm install --no-audit --no-fund && \
+RUN npm install --legacy-peer-deps --no-audit --no-fund && \
     npx playwright install --with-deps chromium-headless-shell && \
     npm cache clean --force
 
