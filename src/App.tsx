@@ -440,6 +440,7 @@ export default function App() {
     const skippedUntil = new Map<number, number>();
     const safeDelaySec = Math.min(30, Math.max(5, Number(loopDelaySec) || 8));
     let isStandbyLogged = false;
+    let consecutiveActionBlocked = 0;
 
     setWaitingForTasks(false);
     appendAutoLog(
@@ -493,6 +494,7 @@ export default function App() {
 
         if (res.ok && res.data?.ok) {
           isStandbyLogged = false;
+          consecutiveActionBlocked = 0;
           setWaitingForTasks(false);
           const rewardVal = Number(res.data.reward || 0);
           setAutoStats((s) => ({
@@ -553,10 +555,23 @@ export default function App() {
           await sleepWithCountdown(safeDelaySec);
           continue;
         }
+        if (code === 'IG_ACTION_BLOCKED') {
+          consecutiveActionBlocked += 1;
+          setAutoStats((s) => ({ ...s, failed: s.failed + 1 }));
+          if (consecutiveActionBlocked >= 3) {
+            appendAutoLog(
+              `PERLU PERHATIAN (IG_ACTION_BLOCKED ${consecutiveActionBlocked}/3 berturut-turut): ${res.data?.error || code}. Loop dihentikan otomatis!`
+            );
+            break;
+          }
+          appendAutoLog(
+            `IG_ACTION_BLOCKED (${consecutiveActionBlocked}/3): Tugas dibatalkan otomatis, langsung cari tugas lain...`
+          );
+          continue;
+        }
         if (
           code === 'PR_LOGIN_REQUIRED' ||
           code === 'IG_CHALLENGE_REQUIRED' ||
-          code === 'IG_ACTION_BLOCKED' ||
           code === 'IG_LOGIN_REQUIRED'
         ) {
           setAutoStats((s) => ({ ...s, failed: s.failed + 1 }));

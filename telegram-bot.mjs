@@ -812,6 +812,8 @@ let tgOffset = 0;
 let awaitingCookieType = null; // 'pr' | 'ig' | null
 let lastDigestAt = Date.now();
 let digestCompletedSince = 0;
+let consecutiveActionBlocked = 0;
+const MAX_CONSECUTIVE_ACTION_BLOCKED = 3;
 const startedAt = Date.now();
 const skippedUntil = new Map();
 
@@ -916,6 +918,7 @@ async function handleAction(actionKey, chatId) {
   if (actionKey === 'cmd:run') {
     state.autoRunning = true;
     stopRequested = false;
+    consecutiveActionBlocked = 0;
     saveStateSoon();
     log('Loop diaktifkan dari Telegram.');
     await notify('Loop otomatis Instagram DIAKTIFKAN (24/7 nonstop).', true);
@@ -1346,6 +1349,7 @@ async function runWorkerForever() {
         }
 
         if (taskSucceeded) {
+          consecutiveActionBlocked = 0;
           state.stats.completed += 1;
           digestCompletedSince += 1;
           state.stats.earnedUsd += Number(currentOrder.reward || 0);
@@ -1368,7 +1372,25 @@ async function runWorkerForever() {
         skippedUntil.set(currentOrder.order_id, Date.now() + 5 * 60 * 1000);
         await cancelOrder(cookies.prHeader, currentOrder.order_id);
 
-        if (/IG_CHALLENGE_REQUIRED|IG_ACTION_BLOCKED|IG_LOGIN_REQUIRED/i.test(errCode)) {
+        if (errCode === 'IG_ACTION_BLOCKED') {
+          consecutiveActionBlocked += 1;
+          await closeBrowser();
+          if (consecutiveActionBlocked >= MAX_CONSECUTIVE_ACTION_BLOCKED) {
+            state.autoRunning = false;
+            saveStateSoon();
+            await notify(
+              `🚨 BERHENTI AMAN: IG_ACTION_BLOCKED terjadi ${consecutiveActionBlocked}x berturut-turut.\n${errMsg}\n\nCek akun IG lalu kirim /run jika sudah aman.`,
+              true
+            );
+          } else {
+            log(
+              `IG_ACTION_BLOCKED (${consecutiveActionBlocked}/${MAX_CONSECUTIVE_ACTION_BLOCKED}) pada #${currentOrder.order_id}. Tugas dibatalkan, lanjut cari tugas lain...`
+            );
+            await notify(
+              `⚠️ IG_ACTION_BLOCKED (${consecutiveActionBlocked}/${MAX_CONSECUTIVE_ACTION_BLOCKED}) pada #${currentOrder.order_id}. Tugas dibatalkan & dilewati, mencari tugas lain...`
+            );
+          }
+        } else if (/IG_CHALLENGE_REQUIRED|IG_LOGIN_REQUIRED/i.test(errCode)) {
           state.autoRunning = false;
           saveStateSoon();
           await closeBrowser();

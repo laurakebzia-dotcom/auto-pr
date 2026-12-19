@@ -394,6 +394,7 @@ async function run() {
 
   const page = await context.newPage();
   let completedCount = 0;
+  let consecutiveActionBlocked = 0;
   const skippedUntil = new Map();
 
   try {
@@ -538,6 +539,7 @@ async function run() {
 
         if (taskSucceeded) {
           completedCount += 1;
+          consecutiveActionBlocked = 0;
         }
       } catch (taskErr) {
         console.error(\`  -> Error pada tugas #\${currentOrder.order_id}: \${taskErr.message}\`);
@@ -547,7 +549,16 @@ async function run() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({}),
         }).catch(() => {});
-        if (/IG_CHALLENGE_REQUIRED|IG_ACTION_BLOCKED|IG_LOGIN_REQUIRED/i.test(taskErr.message)) {
+        if (/IG_ACTION_BLOCKED/i.test(taskErr.message)) {
+          consecutiveActionBlocked += 1;
+          if (consecutiveActionBlocked >= 3) {
+            console.error(\`IG_ACTION_BLOCKED \${consecutiveActionBlocked}x berturut-turut. Berhenti otomatis demi keamanan akun.\`);
+            break;
+          }
+          console.warn(\`  -> IG_ACTION_BLOCKED (\${consecutiveActionBlocked}/3). Tugas dibatalkan, cari tugas lain...\`);
+          continue;
+        }
+        if (/IG_CHALLENGE_REQUIRED|IG_LOGIN_REQUIRED/i.test(taskErr.message)) {
           console.error('Berhenti otomatis demi keamanan akun Instagram.');
           break;
         }
