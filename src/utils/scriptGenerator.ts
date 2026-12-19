@@ -344,6 +344,22 @@ async function executeInstagramAction(page, taskInfo) {
   throw new Error(\`Hanya tugas Follow yang didukung (ditemukan: \${action})\`);
 }
 
+async function warmUpHomeFeed(page) {
+  try {
+    console.log('  -> Warm-up beranda Instagram...');
+    await page.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await sleep(randomBetween(2500, 4200));
+    await checkInstagramSafety(page);
+    const steps = randomBetween(2, 4);
+    for (let i = 0; i < steps; i++) {
+      await page.mouse.wheel(0, randomBetween(260, 620)).catch(() => {});
+      await sleep(randomBetween(1800, 3800));
+    }
+  } catch (err) {
+    if (/IG_CHALLENGE_REQUIRED|IG_ACTION_BLOCKED|IG_LOGIN_REQUIRED/i.test(err.message)) throw err;
+  }
+}
+
 async function run() {
   const prCookieHeader = toCookieHeader(PR_COOKIES_RAW, 'pr.social');
   const igCookieHeader = toCookieHeader(INSTAGRAM_COOKIES_RAW, 'instagram.com');
@@ -395,6 +411,7 @@ async function run() {
   const page = await context.newPage();
   let completedCount = 0;
   let consecutiveActionBlocked = 0;
+  let tasksUntilWarmup = 0;
   const skippedUntil = new Map();
 
   try {
@@ -482,6 +499,11 @@ async function run() {
 
       let taskSucceeded = false;
       try {
+        if (tasksUntilWarmup <= 0) {
+          await warmUpHomeFeed(page);
+          tasksUntilWarmup = randomBetween(4, 7);
+        }
+        tasksUntilWarmup -= 1;
         const shotBuffer = await executeInstagramAction(page, currentOrder);
 
         if (currentOrder.send_after) {

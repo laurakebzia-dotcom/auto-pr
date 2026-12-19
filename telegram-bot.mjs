@@ -60,6 +60,8 @@ const AUTO_START_ENV = (process.env.AUTO_START_LOOP || 'true').toLowerCase() !==
 const NOTIFY_EACH_ENV = (process.env.NOTIFY_EACH_TASK || 'true').toLowerCase() !== 'false';
 const BLOCK_MEDIA = (process.env.BLOCK_MEDIA || 'true').toLowerCase() !== 'false';
 const HEADLESS = (process.env.HEADLESS || 'true').toLowerCase() !== 'false';
+const WARMUP_ENABLED_ENV = (process.env.WARMUP_ENABLED || 'true').toLowerCase() !== 'false';
+const WARMUP_EVERY_TASKS = Math.max(2, Number(process.env.WARMUP_EVERY_TASKS || 5));
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -113,6 +115,7 @@ const defaultState = {
   autoRunning: AUTO_START_ENV,
   delaySec: DEFAULT_DELAY_SEC,
   notifyEachTask: NOTIFY_EACH_ENV,
+  warmupEnabled: WARMUP_ENABLED_ENV,
   stats: {
     completed: 0,
     failed: 0,
@@ -814,8 +817,60 @@ let lastDigestAt = Date.now();
 let digestCompletedSince = 0;
 let consecutiveActionBlocked = 0;
 const MAX_CONSECUTIVE_ACTION_BLOCKED = 3;
+let tasksUntilNextWarmup = 0; // 0 = warm-up gently on first fresh browser launch
 const startedAt = Date.now();
 const skippedUntil = new Map();
+
+function nextWarmupInterval() {
+  const min = Math.max(2, WARMUP_EVERY_TASKS - 1);
+  const max = Math.max(min + 1, WARMUP_EVERY_TASKS + 2);
+  return randomBetween(min, max);
+}
+
+async function captureSafeScreenshot(page = activeSession?.page) {
+  if (!page) return null;
+  try {
+    if (page.isClosed()) return null;
+    return await page.screenshot({ type: 'jpeg', quality: 72, timeout: 10000 });
+  } catch {
+    return null;
+  }
+}
+
+async function warmUpHomeFeed(page, reason = 'rutin') {
+  if (!page || page.isClosed()) return;
+  try {
+    currentTaskLabel = 'Warm-up beranda Instagram...';
+    log(`Warm-up beranda Instagram dimulai (${reason})...`);
+    await page.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await sleep(randomBetween(2500, 4200));
+
+    const sec = await detectInstagramSecurityState(page);
+    if (sec.blocked) {
+      const err = new Error(sec.reason);
+      err.code = sec.code;
+      throw err;
+    }
+
+    const scrollSteps = randomBetween(2, 4);
+    for (let i = 0; i < scrollSteps; i++) {
+      if (stopRequested) break;
+      const deltaY = randomBetween(260, 620);
+      await page.mouse.wheel(0, deltaY).catch(() => {});
+      await sleep(randomBetween(1800, 3800));
+      if (i === scrollSteps - 1 && Math.random() < 0.35) {
+        await page.mouse.wheel(0, -randomBetween(140, 280)).catch(() => {});
+        await sleep(randomBetween(1000, 2000));
+      }
+    }
+    log(`Warm-up beranda selesai (${scrollSteps}x scroll).`);
+  } catch (err) {
+    if (/IG_CHALLENGE_REQUIRED|IG_ACTION_BLOCKED|IG_LOGIN_REQUIRED/i.test(err.code || '')) {
+      throw err;
+    }
+    log(`Warm-up beranda dilewati: ${err.message}`);
+  }
+}
 
 function buildStatusMessage(extraHeader = '') {
   const mem = process.memoryUsage();
@@ -833,6 +888,7 @@ function buildStatusMessage(extraHeader = '') {
     `RAM Node: ${formatMemoryMb(mem.rss)} | VPS: ${formatMemoryMb(usedRam)} / ${formatMemoryMb(totalRam)}`,
     `Jeda Sukses: ${state.delaySec}d (+0.5–3d acak)`,
     `Notif Tiap Tugas: ${state.notifyEachTask ? 'ON' : 'OFF'}`,
+    `Warm-Up Beranda: ${state.warmupEnabled ? `ON (tiap ~${WARMUP_EVERY_TASKS} tugas)` : 'OFF'}`,
     '',
     `Sukses: ${state.stats.completed} | Gagal: ${state.stats.failed} | Skip: ${state.stats.skipped}`,
     `Est. Reward Sesi: $${state.stats.earnedUsd.toFixed(4)}`,
@@ -856,13 +912,20 @@ function getMainKeyboard() {
       ],
       [
         { text: '💰 Balance & Akun', callback_data: 'cmd:balance' },
-        { text: '📝 Log Terakhir', callback_data: 'cmd:log' },
+        { text: '📸 Screenshot', callback_data: 'cmd:screen' },
       ],
       [
         {
-          text: `🔔 Notif Tugas: ${state.notifyEachTask ? 'ON' : 'OFF'}`,
+          text: `🔔 Notif: ${state.notifyEachTask ? 'ON' : 'OFF'}`,
           callback_data: 'toggle:notify',
         },
+        {
+          text: `🌀 Warm-Up: ${state.warmupEnabled ? 'ON' : 'OFF'}`,
+          callback_data: 'toggle:warmup',
+        },
+      ],
+      [
+        { text: '📝 Log Terakhir', callback_data: 'cmd:log' },
         { text: '♻️ Restart Browser', callback_data: 'cmd:recycle' },
       ],
     ],
@@ -901,6 +964,42 @@ async function notify(text, withMenu = false) {
     payload.reply_markup = getMainKeyboard();
   }
   await tgCall('sendMessage', payload);
+}
+
+async function sendPhoto(jpegBuffer, caption, withMenu = false) {
+  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID || !jpegBuffer) {
+    if (caption) await notify(caption, withMenu);
+    return;
+  }
+  try {
+    const form = new FormData();
+    form.append('chat_id', TELEGRAM_CHAT_ID);
+    form.append('caption', String(caption || '').slice(0, 1000));
+    if (withMenu) {
+      form.append('reply_markup', JSON.stringify(getMainKeyboard()));
+    }
+    form.append(
+      'photo',
+      new Blob([new Uint8Array(jpegBuffer)], { type: 'image/jpeg' }),
+      'screen.jpg'
+    );
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendPhoto`, {
+        method: 'POST',
+        body: form,
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        await notify(caption, withMenu);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    await notify(caption, withMenu);
+  }
 }
 
 async function downloadTelegramFile(fileId) {
@@ -983,10 +1082,27 @@ async function handleAction(actionKey, chatId) {
     return;
   }
 
+  if (actionKey === 'cmd:screen') {
+    const shot = await captureSafeScreenshot();
+    if (!shot) {
+      await notify('Browser sedang tidur / tidak ada halaman aktif untuk di-screenshot.', true);
+    } else {
+      await sendPhoto(shot, `Screenshot layar Instagram saat ini (${nowTimeStr()})`, true);
+    }
+    return;
+  }
+
   if (actionKey === 'toggle:notify') {
     state.notifyEachTask = !state.notifyEachTask;
     saveStateSoon();
     await notify(`Notifikasi tiap tugas: ${state.notifyEachTask ? 'ON' : 'OFF'}`, true);
+    return;
+  }
+
+  if (actionKey === 'toggle:warmup') {
+    state.warmupEnabled = !state.warmupEnabled;
+    saveStateSoon();
+    await notify(`Warm-up scroll beranda Instagram: ${state.warmupEnabled ? 'ON' : 'OFF'}`, true);
   }
 }
 
@@ -1080,6 +1196,10 @@ async function handleTelegramUpdate(update) {
     case '/logs':
       await handleAction('cmd:log', chatId);
       break;
+    case '/screen':
+    case '/screenshot':
+      await handleAction('cmd:screen', chatId);
+      break;
     case '/recycle':
       await handleAction('cmd:recycle', chatId);
       break;
@@ -1103,6 +1223,15 @@ async function handleTelegramUpdate(update) {
       await notify(`Notifikasi tiap tugas: ${state.notifyEachTask ? 'ON' : 'OFF'}`);
       break;
     }
+    case '/warmup': {
+      const v = (args[0] || '').toLowerCase();
+      if (v === 'on' || v === 'off') {
+        state.warmupEnabled = v === 'on';
+        saveStateSoon();
+      }
+      await notify(`Warm-up beranda Instagram: ${state.warmupEnabled ? 'ON' : 'OFF'}`);
+      break;
+    }
     case '/setpr':
       awaitingCookieType = 'pr';
       await notify('Kirim JSON array atau file cookies-pr.json sekarang (atau /cancel).');
@@ -1124,9 +1253,11 @@ async function handleTelegramUpdate(update) {
           '/stop - Jeda & tutup browser',
           '/status - Status, RAM & statistik',
           '/balance - Cek saldo, login & antrean',
+          '/screen - Screenshot layar IG sekarang',
           '/log - 15 log aktivitas terakhir',
           '/delay 8 - Atur jeda sukses (5-30 detik)',
           '/notify on|off - Notif setiap tugas',
+          '/warmup on|off - Scroll beranda acak',
           '/setpr - Update cookies PR.Social',
           '/setig - Update cookies Instagram',
           '/recycle - Restart Chromium (bebaskan RAM)',
@@ -1304,8 +1435,18 @@ async function runWorkerForever() {
       currentTaskLabel = `Eksekusi #${currentOrder.order_id} (${currentOrder.action})`;
       try {
         const page = await getOrCreateIgPage(cookies.igList);
+
+        // Occasional natural Instagram home-feed scroll before tasks so behavior isn't monotonous
+        if (state.warmupEnabled && tasksUntilNextWarmup <= 0) {
+          const reason = tasksSinceBrowserLaunch === 0 ? 'awal sesi browser' : 'sela tugas';
+          await warmUpHomeFeed(page, reason);
+          tasksUntilNextWarmup = nextWarmupInterval();
+          currentTaskLabel = `Eksekusi #${currentOrder.order_id} (${currentOrder.action})`;
+        }
+
         const shotBuffer = await executeInstagramAction(page, currentOrder);
         tasksSinceBrowserLaunch += 1;
+        if (tasksUntilNextWarmup > 0) tasksUntilNextWarmup -= 1;
 
         let waitMs = Math.max(3000, (currentOrder.submit_after_sec || 5) * 1000);
         if (currentOrder.send_after) {
@@ -1370,6 +1511,9 @@ async function runWorkerForever() {
         state.stats.lastError = errMsg.slice(0, 180);
         saveStateSoon();
         skippedUntil.set(currentOrder.order_id, Date.now() + 5 * 60 * 1000);
+
+        // Capture screenshot of the Instagram screen BEFORE closing browser
+        const errorShot = await captureSafeScreenshot();
         await cancelOrder(cookies.prHeader, currentOrder.order_id);
 
         if (errCode === 'IG_ACTION_BLOCKED') {
@@ -1378,25 +1522,39 @@ async function runWorkerForever() {
           if (consecutiveActionBlocked >= MAX_CONSECUTIVE_ACTION_BLOCKED) {
             state.autoRunning = false;
             saveStateSoon();
-            await notify(
-              `🚨 BERHENTI AMAN: IG_ACTION_BLOCKED terjadi ${consecutiveActionBlocked}x berturut-turut.\n${errMsg}\n\nCek akun IG lalu kirim /run jika sudah aman.`,
+            await sendPhoto(
+              errorShot,
+              `🚨 BERHENTI AMAN: IG_ACTION_BLOCKED ${consecutiveActionBlocked}x berturut-turut (#${currentOrder.order_id})\n${errMsg}\n\nCek akun IG lalu kirim /run jika sudah aman.`,
               true
             );
           } else {
             log(
               `IG_ACTION_BLOCKED (${consecutiveActionBlocked}/${MAX_CONSECUTIVE_ACTION_BLOCKED}) pada #${currentOrder.order_id}. Tugas dibatalkan, lanjut cari tugas lain...`
             );
-            await notify(
-              `⚠️ IG_ACTION_BLOCKED (${consecutiveActionBlocked}/${MAX_CONSECUTIVE_ACTION_BLOCKED}) pada #${currentOrder.order_id}. Tugas dibatalkan & dilewati, mencari tugas lain...`
+            await sendPhoto(
+              errorShot,
+              `⚠️ IG_ACTION_BLOCKED (${consecutiveActionBlocked}/${MAX_CONSECUTIVE_ACTION_BLOCKED}) pada #${currentOrder.order_id}\n${errMsg}\nTugas dibatalkan, lanjut cari tugas lain...`
             );
           }
         } else if (/IG_CHALLENGE_REQUIRED|IG_LOGIN_REQUIRED/i.test(errCode)) {
           state.autoRunning = false;
           saveStateSoon();
           await closeBrowser();
-          await notify(`🚨 BERHENTI AMAN (${errCode}):\n${errMsg}\n\nCek akun IG lalu kirim /run jika sudah aman.`, true);
-        } else if (/target page, context or browser has been closed|browser has been closed/i.test(errMsg)) {
-          await closeBrowser();
+          await sendPhoto(
+            errorShot,
+            `🚨 BERHENTI AMAN (${errCode}) pada #${currentOrder.order_id}\n${errMsg}\n\nCek akun IG lalu kirim /run jika sudah aman.`,
+            true
+          );
+        } else {
+          if (errorShot) {
+            await sendPhoto(
+              errorShot,
+              `⚠️ Error tugas #${currentOrder.order_id}${errCode ? ` (${errCode})` : ''}\n${errMsg}`
+            );
+          }
+          if (/target page, context or browser has been closed|browser has been closed/i.test(errMsg)) {
+            await closeBrowser();
+          }
         }
       }
     } catch (loopErr) {
