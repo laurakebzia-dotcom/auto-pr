@@ -2140,8 +2140,90 @@ function isVboostLoginRedirect(url, bodyText) {
   return false;
 }
 
+function parseVboostStats(bodyText) {
+  const t = String(bodyText || '');
+  const mainMatch = t.match(/Main:\s*\$([\d.,]+)/i);
+  const adMatch = t.match(/Ad:\s*\$([\d.,]+)/i);
+  const followMatch = t.match(/\bFollow\s*\((\d+)\)/i);
+  const inProgMatch = t.match(/In progress\s*\((\d+)\)/i);
+  return {
+    mainBalance: mainMatch ? mainMatch[1] : null,
+    adBalance: adMatch ? adMatch[1] : null,
+    followCount: followMatch ? Number(followMatch[1]) : null,
+    inProgressCount: inProgMatch ? Number(inProgMatch[1]) : 0,
+  };
+}
+
+function parseVboostInProgressInfo(cardText) {
+  const t = String(cardText || '');
+  const rewardMatch = t.match(/\$([\d.,]+)/);
+  const reward = rewardMatch ? Number(rewardMatch[1].replace(',', '.')) : 0;
+  let username = '';
+  const lines = t
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (let i = 0; i < lines.length; i++) {
+    if (/^Follow\b/i.test(lines[i]) && i > 0) {
+      for (let j = i - 1; j >= 0; j--) {
+        const cand = lines[j].replace(/^@+/, '').trim();
+        if (/^[a-zA-Z0-9._]{2,30}$/.test(cand) && !/^(in|progress|follow|start|hide|report|cancel)$/i.test(cand)) {
+          username = cand;
+          break;
+        }
+      }
+      if (username) break;
+    }
+  }
+  return { username, reward: Number.isFinite(reward) ? reward : 0 };
+}
+
+async function cancelVboostInProgress(page) {
+  try {
+    await page.bringToFront().catch(() => {});
+    const cancelBtn = page.getByRole('button', { name: /^cancel$/i }).first();
+    if (await cancelBtn.isVisible().catch(() => false)) {
+      await cancelBtn.click({ timeout: 6000 }).catch(() => {});
+      await sleep(1500);
+      // Confirm cancel modal if any appears
+      const confirmCancel = page.getByRole('button', { name: /^(yes|confirm|cancel task|ok)$/i }).first();
+      if (await confirmCancel.isVisible().catch(() => false)) {
+        await confirmCancel.click({ timeout: 4000 }).catch(() => {});
+        await sleep(1200);
+      }
+    }
+  } catch {
+    // ignore cancel error
+  }
+}
+
+async function attachVboostScreenshot(page, filePath) {
+  // 1. Direct <input type="file"> (works even when hidden behind "Choose screenshot" label)
+  const fileInput = page.locator('input[type="file"]').first();
+  const hasInput = (await fileInput.count().catch(() => 0)) > 0;
+  if (hasInput) {
+    await fileInput.setInputFiles(filePath);
+    return true;
+  }
+
+  // 2. Fallback: click "Choose screenshot" and catch filechooser event
+  const chooseBtn = page
+    .locator('button, label, a, [role="button"]')
+    .filter({ hasText: /choose screenshot|attach|upload screenshot/i })
+    .first();
+  if (await chooseBtn.isVisible().catch(() => false)) {
+    const [chooser] = await Promise.all([
+      page.waitForEvent('filechooser', { timeout: 8000 }),
+      chooseBtn.click({ timeout: 8000 }),
+    ]);
+    await chooser.setFiles(filePath);
+    return true;
+  }
+  return false;
+}
+
 async function runVboostProfileCycle(p, cookies) {
-  p.currentTaskLabel = '[VB] Scan tugas...';
+  p.currentTaskLabel = '[VB] Scan tugas Follow...';
   const page = await getOrCreateVboostPage(p, cookies);
 
   const curUrl = page.url().toLowerCase();
@@ -2167,50 +2249,91 @@ async function runVboostProfileCycle(p, cookies) {
     return;
   }
 
-  // Try clicking Instagram filter/tab if shown on /cabinet/tasks or /cabinet/social
-  const igTab = page
-    .locator('a, button, [role="tab"]')
-    .filter({ hasText: /^instagram$|^ig$|instagram/i })
+  // Check if a Follow task is already "In progress (1)" (matches screenshot 2)
+  const submitScreenshotBtn = page.getByRole('button', { name: /submit screenshot/i }).first();
+  const openTargetBtn = page
+    .locator('a, button')
+    .filter({ hasText: /open target/i })
     .first();
-  if (await igTab.isVisible().catch(() => false)) {
-    const href = await igTab.getAttribute('href').catch(() => null);
-    if (!href || /social|task|ig|instagram/i.test(href)) {
-      await igTab.click({ timeout: 5000 }).catch(() => {});
-      await sleep(randomBetween(1800, 2800));
+  let hasInProgress =
+    (await submitScreenshotBtn.isVisible().catch(() => false)) ||
+    (await openTargetBtn.isVisible().catch(() => false));
+
+  if (!hasInProgress) {
+    // Strictly select the "Follow (N)" pill filter (matches screenshot 1)
+    const followPill = page
+      .locator('button, [role="tab"], a')
+      .filter({ hasText: /^\s*(?:\S+\s+)?Follow\s*\(\d+\)\s*$/i })
+      .first();
+    if (await followPill.isVisible().catch(() => false)) {
+      await followPill.click({ timeout: 6000 }).catch(() => {});
+      await sleep(randomBetween(1500, 2500));
+    } else {
+      const followAlt = page.getByRole('button', { name: /follow\s*\(\d+\)/i }).first();
+      if (await followAlt.isVisible().catch(() => false)) {
+        await followAlt.click({ timeout: 6000 }).catch(() => {});
+        await sleep(randomBetween(1500, 2500));
+      }
     }
-  }
 
-  bodyText = await page.locator('body').innerText().catch(() => '');
-  // If /cabinet/tasks doesn't show Instagram Follow tasks, also check /cabinet/social once
-  if (!/follow|subscribe/i.test(bodyText) && !page.url().includes('/cabinet/social')) {
-    await page.goto(VBOOST_SOCIAL_URL, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
-    await sleep(randomBetween(2500, 3800));
     bodyText = await page.locator('body').innerText().catch(() => '');
-  }
+    const vbStats = parseVboostStats(bodyText);
 
-  // Find candidate Instagram Follow task card/button
-  const directIgLink = page.locator('a[href*="instagram.com/"]').filter({ hasNotText: /\/p\/|\/reel\//i }).first();
-  const hasDirectIg = await directIgLink.isVisible().catch(() => false);
-  const startTaskBtn = page
-    .getByRole('button', { name: /^(follow|start|open|go|execute|perform|run|claim task|take|do task)$/i })
-    .first();
-  const hasStartBtn = await startTaskBtn.isVisible().catch(() => false);
+    // Click "Start" on the first available Follow task card
+    const startBtn = page.getByRole('button', { name: /^start$/i }).first();
+    if (!(await startBtn.isVisible().catch(() => false))) {
+      // Fall back to /cabinet/social only if not already there and no Start button found
+      if (!page.url().includes('/cabinet/social') && vbStats.followCount == null) {
+        await page.goto(VBOOST_SOCIAL_URL, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+        await sleep(randomBetween(2500, 3500));
+        const followPill2 = page.getByRole('button', { name: /follow\s*\(\d+\)/i }).first();
+        if (await followPill2.isVisible().catch(() => false)) {
+          await followPill2.click({ timeout: 6000 }).catch(() => {});
+          await sleep(1800);
+        }
+      }
+    }
 
-  if (!hasDirectIg && !hasStartBtn) {
-    // Send screenshot at most once every 15 minutes when layout is empty / needs manual binding
-    const now = Date.now();
-    if (now - (p.lastVbEmptyShotAt || 0) > 15 * 60 * 1000) {
-      p.lastVbEmptyShotAt = now;
+    const startBtnReady = page.getByRole('button', { name: /^start$/i }).first();
+    if (!(await startBtnReady.isVisible().catch(() => false))) {
+      const now = Date.now();
+      if (now - (p.lastVbEmptyShotAt || 0) > 15 * 60 * 1000) {
+        p.lastVbEmptyShotAt = now;
+        const shot = await captureSafeScreenshot(page);
+        await sendPhoto(
+          shot,
+          `ℹ️ [${p.name}] [VB] Tidak ada tugas Follow tersedia${vbStats.followCount != null ? ` (Follow: ${vbStats.followCount})` : ''}.${vbStats.mainBalance ? ` Saldo Main: $${vbStats.mainBalance}` : ''}`
+        );
+      }
+      p.currentTaskLabel = `[VB] Standby (${globalState.delaySec}d)`;
+      await sleep(globalState.delaySec * 1000);
+      return;
+    }
+
+    log(`[VB] Menekan Start pada tugas Follow...`, p.name);
+    await startBtnReady.click({ timeout: 8000 });
+    await sleep(randomBetween(2200, 3400));
+
+    hasInProgress =
+      (await submitScreenshotBtn.isVisible().catch(() => false)) ||
+      (await openTargetBtn.isVisible().catch(() => false));
+    if (!hasInProgress) {
       const shot = await captureSafeScreenshot(page);
       await sendPhoto(
         shot,
-        `ℹ️ [${p.name}] [VB] Tidak ada tugas Follow IG terdeteksi di ${page.url()}.\nCek screenshot (mungkin antrean kosong, akun IG belum ditautkan di VBoost, atau ada verifikasi).`
+        `⚠️ [${p.name}] [VB] Setelah klik Start, kartu "In progress" belum muncul. Cek screenshot.`
       );
+      await sleep(globalState.delaySec * 1000);
+      return;
     }
-    p.currentTaskLabel = `[VB] Standby (${globalState.delaySec}d)`;
-    await sleep(globalState.delaySec * 1000);
-    return;
   }
+
+  // Extract username & reward from the In progress section text
+  const fullText = await page.locator('body').innerText().catch(() => '');
+  const inProgSection = fullText.match(/In progress[\s\S]{0,600}/i)?.[0] || fullText;
+  const taskInfo = parseVboostInProgressInfo(inProgSection);
+  const taskLabel = taskInfo.username ? `@${taskInfo.username}` : 'target';
+  const taskReward = Number(taskInfo.reward || 0);
 
   // Periodic warm-up scroll on this profile's separate IG account
   if (globalState.warmupEnabled && p.tasksUntilWarmup <= 0) {
@@ -2228,104 +2351,146 @@ async function runVboostProfileCycle(p, cookies) {
   let igPage = null;
   let openedPopup = false;
   let targetUrl = '';
-  p.currentTaskLabel = '[VB] Menjalankan Follow IG...';
+  let proofPath = '';
+  p.currentTaskLabel = `[VB] Follow ${taskLabel}...`;
 
   try {
-    if (hasDirectIg) {
-      targetUrl = await directIgLink.getAttribute('href').catch(() => '');
-      igPage = await page.context().newPage();
-      igPage.setDefaultTimeout(25000);
-      openedPopup = true;
-    } else if (hasStartBtn) {
-      const popupPromise = page.context().waitForEvent('page', { timeout: 10000 }).catch(() => null);
-      await startTaskBtn.click({ timeout: 8000 });
-      const popup = await popupPromise;
-      if (popup) {
-        igPage = popup;
+    // 1. Open target via "Open target ↗" button/link (or fallback to https://www.instagram.com/<username>/)
+    const openLoc = page
+      .locator('a, button')
+      .filter({ hasText: /open target/i })
+      .first();
+    if (await openLoc.isVisible().catch(() => false)) {
+      const href = await openLoc.getAttribute('href').catch(() => null);
+      if (href && /instagram\.com/i.test(href)) {
+        targetUrl = href;
+        igPage = await page.context().newPage();
+        igPage.setDefaultTimeout(25000);
         openedPopup = true;
-        await igPage.waitForLoadState('domcontentloaded', { timeout: 20000 }).catch(() => {});
-        await sleep(2000);
-        targetUrl = igPage.url();
       } else {
-        // Task card may reveal a direct instagram.com link after clicking Start
-        await sleep(2000);
-        const revealed = page.locator('a[href*="instagram.com/"]').first();
-        if (await revealed.isVisible().catch(() => false)) {
-          targetUrl = await revealed.getAttribute('href').catch(() => '');
-          igPage = await page.context().newPage();
-          igPage.setDefaultTimeout(25000);
+        const popupPromise = page.context().waitForEvent('page', { timeout: 10000 }).catch(() => null);
+        await openLoc.click({ timeout: 8000 });
+        const popup = await popupPromise;
+        if (popup) {
+          igPage = popup;
           openedPopup = true;
+          await igPage.waitForLoadState('domcontentloaded', { timeout: 20000 }).catch(() => {});
+          await sleep(1800);
+          targetUrl = igPage.url();
         }
       }
     }
 
+    if (!targetUrl && taskInfo.username) {
+      targetUrl = `https://www.instagram.com/${taskInfo.username}/`;
+      igPage = await page.context().newPage();
+      igPage.setDefaultTimeout(25000);
+      openedPopup = true;
+    }
+
     if (!igPage || !targetUrl || !/instagram\.com/i.test(targetUrl)) {
       const shot = await captureSafeScreenshot(page);
-      if (Date.now() - (p.lastVbEmptyShotAt || 0) > 10 * 60 * 1000) {
-        p.lastVbEmptyShotAt = Date.now();
-        await sendPhoto(
-          shot,
-          `⚠️ [${p.name}] [VB] Link target Instagram tidak terbuka otomatis. Cek screenshot untuk memastikan format tugas VBoost.`
-        );
-      }
+      await sendPhoto(
+        shot,
+        `⚠️ [${p.name}] [VB] Gagal membuka target Instagram (${taskLabel}). Cek screenshot.`
+      );
       await sleep(globalState.delaySec * 1000);
       return;
     }
 
-    // Run our proven Follow-only executor + IG security/action-block checks
+    // 2. Execute Follow + security/action-block checks
     await executeFollowAction(p, igPage, {
       action: FOLLOW_ONLY_ACTION,
       target_url: targetUrl,
-      target: '',
+      target: taskInfo.username || '',
     });
 
-    await sleep(randomBetween(2500, 4200));
+    // 3. Wait for button state to show "Following" / "Requested", scroll to top, take real proof screenshot
+    await sleep(randomBetween(2200, 3200));
+    await igPage.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+    await sleep(600);
+    await igPage.setViewportSize({ width: 430, height: 860 }).catch(() => {});
+    await sleep(500);
+
+    const proofBuf = await igPage.screenshot({ type: 'jpeg', quality: 82 });
+    proofPath = path.join(os.tmpdir(), `vb-proof-${p.name}-${Date.now()}.jpg`);
+    fs.writeFileSync(proofPath, proofBuf);
+
     if (openedPopup && !igPage.isClosed()) {
       await igPage.close().catch(() => {});
       igPage = null;
     }
 
-    // Return to VBoost tab and click Check / Verify / Confirm / Done / Claim
+    // 4. Upload proof screenshot to VBoost "Choose screenshot" & click "Submit screenshot"
     await page.bringToFront().catch(() => {});
-    await sleep(randomBetween(1200, 2200));
-    const verifyBtn = page
-      .getByRole('button', { name: /^(check|verify|confirm|done|complete|claim|submit|i followed)$/i })
-      .first();
-    let clickedVerify = false;
-    if (await verifyBtn.isVisible().catch(() => false)) {
-      const disabled = await verifyBtn.isDisabled().catch(() => false);
-      if (!disabled) {
-        await verifyBtn.click({ timeout: 8000 }).catch(() => {});
-        clickedVerify = true;
-        await sleep(randomBetween(3000, 4500));
+    await sleep(randomBetween(800, 1400));
+    const attached = await attachVboostScreenshot(page, proofPath);
+    if (!attached) {
+      throw new Error('Input upload "Choose screenshot" tidak ditemukan di halaman VBoost.');
+    }
+
+    // Wait up to 8s until "Submit screenshot" button is enabled
+    const submitBtn = page.getByRole('button', { name: /submit screenshot/i }).first();
+    let canSubmit = false;
+    for (let i = 0; i < 16; i++) {
+      if ((await submitBtn.isVisible().catch(() => false)) && !(await submitBtn.isDisabled().catch(() => true))) {
+        canSubmit = true;
+        break;
       }
+      await sleep(500);
+    }
+    if (!canSubmit) {
+      throw new Error('Tombol "Submit screenshot" tetap nonaktif setelah upload bukti.');
+    }
+
+    await submitBtn.click({ timeout: 10000 });
+    await sleep(randomBetween(3200, 4800));
+
+    // Verify "Submit screenshot" disappeared (task submitted!)
+    const stillOpen = await submitBtn.isVisible().catch(() => false);
+    if (stillOpen) {
+      const checkShot = await captureSafeScreenshot(page);
+      await sendPhoto(
+        checkShot,
+        `⚠️ [${p.name}] [VB] Screenshot bukti sudah di-submit untuk ${taskLabel}, tapi kartu masih tampil — cek layar.`
+      );
+      await sleep(globalState.delaySec * 1000);
+      return;
     }
 
     p.tasksSinceLaunch += 1;
     p.tasksUntilWarmup -= 1;
     p.consecutiveActionBlocked = 0;
+    p.state.stats.completed += 1;
+    p.state.stats.earnedUsd += taskReward;
+    p.state.stats.lastTaskAt = `${nowTimeStr()} (VB ${taskLabel})`;
+    p.state.stats.lastError = null;
+    saveProfileState(p);
 
-    if (clickedVerify) {
-      p.state.stats.completed += 1;
-      p.state.stats.lastTaskAt = `${nowTimeStr()} (VB Follow)`;
-      p.state.stats.lastError = null;
-      saveProfileState(p);
-      log(`[VB] Follow selesai & diverifikasi (${targetUrl}).`, p.name);
-      if (globalState.notifyEachTask) {
-        await notify(`✅ [${p.name}] [VB] Follow IG terverifikasi! Total: ${p.state.stats.completed}`);
-      }
-    } else {
-      log(`[VB] Follow dilakukan (${targetUrl}), tombol Check belum terlihat.`, p.name);
+    const afterStats = parseVboostStats(await page.locator('body').innerText().catch(() => ''));
+    log(`[VB] Submit bukti sukses (${taskLabel}, +$${taskReward.toFixed(4)}).`, p.name);
+    if (globalState.notifyEachTask) {
+      await notify(
+        `✅ [${p.name}] [VB] Follow ${taskLabel} +$${taskReward.toFixed(4)} (bukti screenshot terkirim!) | Total: ${p.state.stats.completed}${afterStats.mainBalance ? ` | Main: $${afterStats.mainBalance}` : ''}`
+      );
     }
   } catch (taskErr) {
     const errCode = taskErr.code || '';
     const errMsg = taskErr.message || String(taskErr);
-    log(`[VB] Gagal tugas IG: ${errCode ? `${errCode} - ` : ''}${errMsg}`, p.name);
+    log(`[VB] Gagal tugas ${taskLabel}: ${errCode ? `${errCode} - ` : ''}${errMsg}`, p.name);
     p.state.stats.failed += 1;
     p.state.stats.lastError = errMsg.slice(0, 180);
     saveProfileState(p);
 
     const errShot = await captureSafeScreenshot(igPage && !igPage.isClosed() ? igPage : page);
+    if (openedPopup && igPage && !igPage.isClosed()) {
+      await igPage.close().catch(() => {});
+      igPage = null;
+    }
+
+    // Cancel stuck In progress task on VBoost before reporting/continuing
+    await cancelVboostInProgress(page);
+
     if (errCode === 'IG_ACTION_BLOCKED') {
       p.consecutiveActionBlocked += 1;
       await closeProfileContext(p);
@@ -2334,13 +2499,13 @@ async function runVboostProfileCycle(p, cookies) {
         saveProfileState(p);
         await sendPhoto(
           errShot,
-          `🚨 [${p.name}] [VB] BERHENTI AMAN: IG_ACTION_BLOCKED ${p.consecutiveActionBlocked}x berturut-turut\n${errMsg}`,
+          `🚨 [${p.name}] [VB] BERHENTI AMAN: IG_ACTION_BLOCKED ${p.consecutiveActionBlocked}x berturut-turut (${taskLabel})\n${errMsg}`,
           true
         );
       } else {
         await sendPhoto(
           errShot,
-          `⚠️ [${p.name}] [VB] IG_ACTION_BLOCKED (${p.consecutiveActionBlocked}/${MAX_CONSECUTIVE_ACTION_BLOCKED})\n${errMsg}`
+          `⚠️ [${p.name}] [VB] IG_ACTION_BLOCKED (${p.consecutiveActionBlocked}/${MAX_CONSECUTIVE_ACTION_BLOCKED}) pada ${taskLabel}\n${errMsg}\nTugas dibatalkan, lanjut cari tugas lain...`
         );
       }
     } else if (/IG_CHALLENGE_REQUIRED|IG_LOGIN_REQUIRED/i.test(errCode)) {
@@ -2349,15 +2514,22 @@ async function runVboostProfileCycle(p, cookies) {
       await closeProfileContext(p);
       await sendPhoto(
         errShot,
-        `🚨 [${p.name}] [VB] BERHENTI AMAN (${errCode}):\n${errMsg}`,
+        `🚨 [${p.name}] [VB] BERHENTI AMAN (${errCode}) pada ${taskLabel}:\n${errMsg}`,
         true
       );
     } else if (errShot) {
-      await sendPhoto(errShot, `⚠️ [${p.name}] [VB] Error tugas:\n${errMsg}`);
+      await sendPhoto(errShot, `⚠️ [${p.name}] [VB] Error tugas ${taskLabel} (dibatalkan):\n${errMsg}`);
     }
   } finally {
     if (openedPopup && igPage && !igPage.isClosed()) {
       await igPage.close().catch(() => {});
+    }
+    if (proofPath) {
+      try {
+        if (fs.existsSync(proofPath)) fs.unlinkSync(proofPath);
+      } catch {
+        // ignore temp cleanup failure
+      }
     }
   }
 
@@ -3077,18 +3249,18 @@ async function sendProfileBalance(p) {
       igText = igOnly.igOk ? `OK (@${igOnly.igUsername})` : 'GAGAL';
     }
     let vbText = cookies.vbList.length > 0 ? 'Cookie ada' : 'BELUM';
-    let cabinetSnippet = '';
+    let stats = { mainBalance: null, adBalance: null, followCount: null, inProgressCount: 0 };
     if (cookies.vbList.length > 0) {
       try {
         const page = await getOrCreateVboostPage(p, cookies);
-        await page.goto(VBOOST_CABINET_URL, { waitUntil: 'domcontentloaded', timeout: 35000 });
+        await page.goto(VBOOST_TASKS_URL, { waitUntil: 'domcontentloaded', timeout: 35000 });
         await sleep(2500);
         const body = await page.locator('body').innerText().catch(() => '');
         if (isVboostLoginRedirect(page.url(), body)) {
           vbText = 'EXPIRED / perlu login';
         } else {
           vbText = 'OK (Login aktif)';
-          cabinetSnippet = body.replace(/\s+/g, ' ').trim().slice(0, 180);
+          stats = parseVboostStats(body);
         }
       } catch (err) {
         vbText = `Error: ${err.message}`;
@@ -3097,10 +3269,11 @@ async function sendProfileBalance(p) {
     const lines = [
       `[${p.name}] [VB] CEK AKUN VBOOST.IO`,
       `VBoost.io: ${vbText}`,
+      `Saldo Main: ${stats.mainBalance != null ? `$${stats.mainBalance}` : '-'} | Ad: ${stats.adBalance != null ? `$${stats.adBalance}` : '$0.00'}`,
+      `Antrean Follow: ${stats.followCount != null ? stats.followCount : '-'}${stats.inProgressCount > 0 ? ` | In progress: ${stats.inProgressCount}` : ''}`,
       `Instagram (terpisah): ${igText}`,
-      `Selesai sesi: ${p.state.stats.completed} | Jaringan: ${maskProxy(cookies.proxyRaw)}`,
+      `Selesai sesi: ${p.state.stats.completed} ($${p.state.stats.earnedUsd.toFixed(4)}) | Jaringan: ${maskProxy(cookies.proxyRaw)}`,
     ];
-    if (cabinetSnippet) lines.push(`Cuplikan /cabinet: ${cabinetSnippet}`);
     return lines.join('\n');
   }
 
