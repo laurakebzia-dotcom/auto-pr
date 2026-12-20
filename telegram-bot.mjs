@@ -3605,6 +3605,19 @@ async function runProfileLoop(p) {
         p.tasksSinceLaunch += 1;
         if (orderBucket === 'ig_follow' && p.tasksUntilWarmup > 0) p.tasksUntilWarmup -= 1;
 
+        let xProofPath = '';
+        if (orderBucket === 'x_like') {
+          try {
+            await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+            await sleep(400);
+            const proofBuf = await page.screenshot({ type: 'jpeg', quality: 82, timeout: 10000 });
+            xProofPath = path.join(os.tmpdir(), `pr-xlike-${p.name}-${currentOrder.order_id}-${Date.now()}.jpg`);
+            fs.writeFileSync(xProofPath, proofBuf);
+          } catch {
+            // proceed with api-check even if screenshot capture fails
+          }
+        }
+
         let waitMs = Math.max(3000, (currentOrder.submit_after_sec || 5) * 1000);
         if (currentOrder.send_after) {
           const rem = Date.parse(currentOrder.send_after) - Date.now() + 1200;
@@ -3614,30 +3627,127 @@ async function runProfileLoop(p) {
 
         let verified = false;
         let lastData = {};
-        for (let attempt = 1; attempt <= 4; attempt++) {
-          const checkRes = await prFetch(`/api/tasks/${currentOrder.order_id}/api-check`, cookies.prHeader, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: '{}',
-          });
-          lastData = checkRes.data || {};
-          if (lastData.approved || lastData.code === 'queued') {
-            verified = true;
-            log(`Sukses ${orderLabel} #${currentOrder.order_id}: ${lastData.approved ? 'APPROVED' : 'QUEUED'}`, p.name);
+        let lastStatus = 0;
+        let lastRaw = '';
+        let needsScreenshotFallback = false;
+
+        try {
+          for (let attempt = 1; attempt <= 4; attempt++) {
+            const checkRes = await prFetch(`/api/tasks/${currentOrder.order_id}/api-check`, cookies.prHeader, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: '{}',
+            });
+            lastStatus = checkRes.status || 0;
+            lastData = checkRes.data || {};
+            lastRaw = String(checkRes.rawText || '').slice(0, 220);
+
+            const codeLow = String(lastData.code || '').toLowerCase();
+            const statusLow = String(lastData.status || '').toLowerCase();
+            const errTextLow = String(lastData.error || lastData.message || lastData.reason || lastRaw || '').toLowerCase();
+
+            if (
+              lastData.approved === true ||
+              lastData.in_review === true ||
+              codeLow === 'queued' ||
+              codeLow === 'approved' ||
+              codeLow === 'submitted' ||
+              codeLow === 'in_review' ||
+              statusLow === 'queued' ||
+              statusLow === 'approved' ||
+              statusLow === 'review' ||
+              statusLow === 'in_review' ||
+              (lastData.ok === true && (lastData.verified === true || lastData.submitted === true))
+            ) {
+              verified = true;
+              log(
+                `Sukses ${orderLabel} #${currentOrder.order_id}: ${lastData.approved ? 'APPROVED' : (lastData.code || lastData.status || 'SUBMITTED').toString().toUpperCase()}`,
+                p.name
+              );
+              break;
+            }
+
+            if (
+              /too_fast|rechecking|not_found|not_liked|not_followed|pending|retry/.test(codeLow) ||
+              /try again|still checking|not detected|belum terdeteksi/.test(errTextLow)
+            ) {
+              await sleep(Math.min((Number(lastData.wait || lastData.wait_sec || 6) + 1) * 1000, 15000));
+              continue;
+            }
+
+            if (
+              /screenshot|proof|manual|not.?supported|api.?check/.test(`${codeLow} ${errTextLow}`) ||
+              lastStatus === 404 ||
+              lastStatus === 405
+            ) {
+              needsScreenshotFallback = true;
+              break;
+            }
+
             break;
           }
-          if (lastData.code === 'too_fast' || lastData.code === 'rechecking') {
-            await sleep(Math.min((Number(lastData.wait || 6) + 1) * 1000, 15000));
-            continue;
+
+          // Fallback: if PR.Social requires screenshot upload for this X Like task, submit the captured proof via UI
+          if (!verified && needsScreenshotFallback && xProofPath && cookies.prList?.length > 0) {
+            log(`Mencoba upload screenshot bukti ${orderLabel} #${currentOrder.order_id} ke PR.Social...`, p.name);
+            let prPage = null;
+            try {
+              await page.context().addCookies(toPlaywrightCookies(cookies.prList, '.pr.social'));
+              prPage = await page.context().newPage();
+              await prPage.goto('https://pr.social/tasks', { waitUntil: 'domcontentloaded', timeout: 35000 });
+              await sleep(3000);
+
+              // Open active In progress modal if not already open
+              let fileInput = prPage.locator('input[type="file"]').first();
+              if ((await fileInput.count().catch(() => 0)) === 0) {
+                const activeCard = prPage
+                  .locator('button, a, [role="button"], div')
+                  .filter({ hasText: /in progress/i })
+                  .first();
+                if (await activeCard.isVisible().catch(() => false)) {
+                  await activeCard.click({ timeout: 6000 }).catch(() => {});
+                  await sleep(2200);
+                }
+                fileInput = prPage.locator('input[type="file"]').first();
+              }
+
+              if ((await fileInput.count().catch(() => 0)) > 0) {
+                await fileInput.setInputFiles(xProofPath);
+                await sleep(2500);
+                const submitBtn = prPage
+                  .getByRole('button', { name: /send for review|submit|send proof|kirim|done|check my/i })
+                  .first();
+                if (await submitBtn.isVisible().catch(() => false)) {
+                  await submitBtn.click({ timeout: 8000 });
+                  await sleep(3500);
+                  verified = true;
+                  log(`Sukses upload bukti screenshot ${orderLabel} #${currentOrder.order_id}!`, p.name);
+                }
+              }
+            } catch (uiErr) {
+              log(`Fallback upload screenshot gagal: ${uiErr.message}`, p.name);
+            } finally {
+              if (prPage && !prPage.isClosed()) await prPage.close().catch(() => {});
+            }
           }
-          if (/screenshot/i.test(String(lastData.code || ''))) {
-            p.skippedUntil.set(currentOrder.order_id, Date.now() + 24 * 60 * 60 * 1000);
-            break;
+
+          if (!verified) {
+            const detail = lastData.error || lastData.message || lastData.reason || lastRaw || '';
+            const codeLabel = lastData.code || `HTTP_${lastStatus || 'ERR'}`;
+            const suffix = detail ? ` | ${String(detail).replace(/\s+/g, ' ').slice(0, 140)}` : '';
+            if (needsScreenshotFallback) {
+              p.skippedUntil.set(currentOrder.order_id, Date.now() + 24 * 60 * 60 * 1000);
+            }
+            throw new Error(`Verifikasi gagal (${codeLabel}${suffix})`);
           }
-          break;
-        }
-        if (!verified) {
-          throw new Error(`Verifikasi gagal (${lastData.code || 'API_CHECK_FAILED'})`);
+        } finally {
+          if (xProofPath) {
+            try {
+              if (fs.existsSync(xProofPath)) fs.unlinkSync(xProofPath);
+            } catch {
+              // ignore cleanup error
+            }
+          }
         }
 
         taskSucceeded = true;
@@ -3662,7 +3772,9 @@ async function runProfileLoop(p) {
         p.state.stats.failed += 1;
         p.state.stats.lastError = errMsg.slice(0, 180);
         saveProfileState(p);
-        p.skippedUntil.set(currentOrder.order_id, Date.now() + 5 * 60 * 1000);
+        const nextSkip = Date.now() + 5 * 60 * 1000;
+        const prevSkip = p.skippedUntil.get(currentOrder.order_id) || 0;
+        p.skippedUntil.set(currentOrder.order_id, Math.max(prevSkip, nextSkip));
 
         const errorShot = await captureSafeScreenshot(p.page);
         await cancelOrder(cookies.prHeader, currentOrder.order_id);
