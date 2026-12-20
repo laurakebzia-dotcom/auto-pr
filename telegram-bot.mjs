@@ -2257,6 +2257,71 @@ async function gotoXWithRetry(p, page, targetUrl) {
   throw timeoutErr;
 }
 
+const X_FOLLOW_BTN_TEXT_RE = /^\s*(Follow|Follow back|Ikuti|Ikuti balik)\s*$/i;
+const X_FOLLOWING_BTN_TEXT_RE = /^\s*(Following|Pending|Requested|Mengikuti|Menunggu)\s*$/i;
+
+async function isInsideExcludedXZone(locator) {
+  return await locator
+    .evaluate((el) =>
+      Boolean(
+        el.closest('nav, aside, [data-testid="sidebarColumn"], article[data-testid="tweet"], [role="tablist"]')
+      )
+    )
+    .catch(() => true);
+}
+
+async function findVisibleXProfileBtn(scope, selectors, textRe) {
+  for (const sel of selectors) {
+    const base = scope.locator(sel);
+    const group = textRe ? base.filter({ hasText: textRe }) : base;
+    const count = Math.min(await group.count().catch(() => 0), 20);
+    for (let i = 0; i < count; i++) {
+      const loc = group.nth(i);
+      if (!(await loc.isVisible().catch(() => false))) continue;
+      if (await isInsideExcludedXZone(loc)) continue;
+      if (textRe) {
+        const txt = (await loc.innerText().catch(() => '')).trim();
+        if (!textRe.test(txt)) continue;
+      }
+      return loc;
+    }
+  }
+  return null;
+}
+
+async function findXFollowButton(scope) {
+  // 1. Classic X testid / aria-label selectors
+  const exact = await findVisibleXProfileBtn(
+    scope,
+    [
+      '[data-testid="placementTracking"] [data-testid$="-follow"]',
+      'button[data-testid$="-follow"], [role="button"][data-testid$="-follow"]',
+      'button[aria-label^="Follow @"], [role="button"][aria-label^="Follow @"]',
+    ],
+    null
+  );
+  if (exact) return exact;
+
+  // 2. New 2026 X profile layout ("Message" | "Follow" pill button inside primaryColumn)
+  return await findVisibleXProfileBtn(scope, ['button, [role="button"]'], X_FOLLOW_BTN_TEXT_RE);
+}
+
+async function findXFollowingButton(scope) {
+  const exact = await findVisibleXProfileBtn(
+    scope,
+    [
+      '[data-testid="placementTracking"] [data-testid$="-unfollow"], [data-testid="placementTracking"] [data-testid$="-pending"]',
+      'button[data-testid$="-unfollow"], button[data-testid$="-pending"], [role="button"][data-testid$="-unfollow"], [role="button"][data-testid$="-pending"]',
+      'button[aria-label^="Following @"], button[aria-label^="Pending @"], [role="button"][aria-label^="Following @"]',
+    ],
+    null
+  );
+  if (exact) return exact;
+
+  // Text fallback strictly excludes follower counts like "1,692 Following"
+  return await findVisibleXProfileBtn(scope, ['button, [role="button"]'], X_FOLLOWING_BTN_TEXT_RE);
+}
+
 async function executeXFollowAction(p, page, order) {
   const targetUrl = normalizeXTargetUrl(order.target_url, order.target, 'follow');
   if (!targetUrl) throw new Error('URL target profil X (Twitter) kosong.');
@@ -2272,8 +2337,10 @@ async function executeXFollowAction(p, page, order) {
     throw err;
   }
 
-  const primary = page.locator('[data-testid="primaryColumn"]').first();
-  await primary.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+  const primaryCol = page.locator('[data-testid="primaryColumn"]').first();
+  await primaryCol.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+  const scope = (await primaryCol.isVisible().catch(() => false)) ? primaryCol : page.locator('main').first();
+
   const bodyText = await page.locator('body').innerText().catch(() => '');
   if (/this account doesn'?t exist|account suspended|try searching for another/i.test(bodyText)) {
     const err = new Error('Profil target X tidak tersedia / ditangguhkan.');
@@ -2281,32 +2348,19 @@ async function executeXFollowAction(p, page, order) {
     throw err;
   }
 
-  // Strictly scope to primaryColumn (never sidebar "Who to follow")
-  const unfollowBtn = primary.locator('[data-testid="placementTracking"] [data-testid$="-unfollow"], [data-testid="placementTracking"] [data-testid$="-pending"]').first();
-  if (await unfollowBtn.isVisible().catch(() => false)) {
+  if (await findXFollowingButton(scope)) {
     log('[X] Sudah mengikuti / pending.', p.name);
     return;
   }
 
-  const followCandidates = [
-    primary.locator('[data-testid="placementTracking"] [data-testid$="-follow"]').first(),
-    primary.locator('button[data-testid$="-follow"]').first(),
-    primary.locator('button[aria-label^="Follow @"], [role="button"][aria-label^="Follow @"]').first(),
-  ];
-
   let followBtn = null;
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline && !followBtn) {
-    if (await unfollowBtn.isVisible().catch(() => false)) {
+    if (await findXFollowingButton(scope)) {
       log('[X] Sudah mengikuti / pending.', p.name);
       return;
     }
-    for (const loc of followCandidates) {
-      if (await loc.isVisible().catch(() => false)) {
-        followBtn = loc;
-        break;
-      }
-    }
+    followBtn = await findXFollowButton(scope);
     if (!followBtn) await sleep(600);
   }
 
@@ -2327,12 +2381,7 @@ async function executeXFollowAction(p, page, order) {
       err.code = postSec.code;
       throw err;
     }
-    if (await unfollowBtn.isVisible().catch(() => false)) {
-      settled = true;
-      break;
-    }
-    const stillUnf = await primary.locator('button[data-testid$="-unfollow"], button[data-testid$="-pending"]').first().isVisible().catch(() => false);
-    if (stillUnf) {
+    if (await findXFollowingButton(scope)) {
       settled = true;
       break;
     }
