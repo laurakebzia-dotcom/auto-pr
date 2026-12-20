@@ -2222,13 +2222,47 @@ async function attachVboostScreenshot(page, filePath) {
   return false;
 }
 
+async function isOnVboostInstagramTaskList(page) {
+  const txt = await page.locator('body').innerText().catch(() => '');
+  if (/submit screenshot|open target/i.test(txt)) return true;
+  if (/\bFollow\s*\(\d+\)/i.test(txt) && /\bAll\s*\(\d+\)/i.test(txt)) return true;
+  if (/^start$/im.test(txt) && /\bFollow\b/i.test(txt) && !/Social media tasks/i.test(txt)) return true;
+  return false;
+}
+
+async function openVboostInstagramTasksPage(page, p = null) {
+  if (await isOnVboostInstagramTaskList(page)) return true;
+
+  // Try clicking the "Instagram" card or left-sidebar link shown on /cabinet/social
+  const candidates = [
+    page.locator('a[href*="/ig" i], a[href*="instagram" i]').first(),
+    page.locator('a, button, [role="link"], [role="button"]').filter({ hasText: /Instagram/i }).filter({ hasText: /Account linked|\d+/i }).first(),
+    page.locator('aside a, nav a').filter({ hasText: /Instagram/i }).first(),
+    page.locator('a, button').filter({ hasText: /^\s*Instagram\s*$/i }).first(),
+    page.getByText('Instagram', { exact: true }).first(),
+  ];
+
+  for (const loc of candidates) {
+    if (await loc.isVisible().catch(() => false)) {
+      if (p) log('[VB] Membuka kategori Instagram dari menu VBoost...', p.name);
+      await loc.click({ timeout: 8000 }).catch(() => {});
+      for (let i = 0; i < 6; i++) {
+        await sleep(900);
+        if (await isOnVboostInstagramTaskList(page)) return true;
+      }
+    }
+  }
+
+  return await isOnVboostInstagramTaskList(page);
+}
+
 async function runVboostProfileCycle(p, cookies) {
   p.currentTaskLabel = '[VB] Scan tugas Follow...';
   const page = await getOrCreateVboostPage(p, cookies);
 
   const curUrl = page.url().toLowerCase();
   if (!curUrl.includes('vboost.io/cabinet')) {
-    await page.goto(VBOOST_TASKS_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await page.goto(VBOOST_SOCIAL_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await sleep(randomBetween(3000, 4500));
   } else {
     await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
@@ -2248,6 +2282,9 @@ async function runVboostProfileCycle(p, cookies) {
     );
     return;
   }
+
+  // If sitting on the "Social media tasks" hub (/cabinet/social), click Instagram card / sidebar link first!
+  await openVboostInstagramTasksPage(page, p);
 
   // Check if a Follow task is already "In progress (1)" (matches screenshot 2)
   const submitScreenshotBtn = page.getByRole('button', { name: /submit screenshot/i }).first();
@@ -2277,21 +2314,21 @@ async function runVboostProfileCycle(p, cookies) {
     }
 
     bodyText = await page.locator('body').innerText().catch(() => '');
-    const vbStats = parseVboostStats(bodyText);
+    let vbStats = parseVboostStats(bodyText);
 
-    // Click "Start" on the first available Follow task card
+    // If still not on Instagram task list, try /cabinet/tasks once as fallback
     const startBtn = page.getByRole('button', { name: /^start$/i }).first();
-    if (!(await startBtn.isVisible().catch(() => false))) {
-      // Fall back to /cabinet/social only if not already there and no Start button found
-      if (!page.url().includes('/cabinet/social') && vbStats.followCount == null) {
-        await page.goto(VBOOST_SOCIAL_URL, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
-        await sleep(randomBetween(2500, 3500));
-        const followPill2 = page.getByRole('button', { name: /follow\s*\(\d+\)/i }).first();
-        if (await followPill2.isVisible().catch(() => false)) {
-          await followPill2.click({ timeout: 6000 }).catch(() => {});
-          await sleep(1800);
-        }
+    if (!(await startBtn.isVisible().catch(() => false)) && !page.url().includes('/cabinet/tasks') && vbStats.followCount == null) {
+      await page.goto(VBOOST_TASKS_URL, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+      await sleep(randomBetween(2500, 3500));
+      await openVboostInstagramTasksPage(page, p);
+      const followPill2 = page.getByRole('button', { name: /follow\s*\(\d+\)/i }).first();
+      if (await followPill2.isVisible().catch(() => false)) {
+        await followPill2.click({ timeout: 6000 }).catch(() => {});
+        await sleep(1800);
       }
+      bodyText = await page.locator('body').innerText().catch(() => '');
+      vbStats = parseVboostStats(bodyText);
     }
 
     const startBtnReady = page.getByRole('button', { name: /^start$/i }).first();
@@ -3253,12 +3290,14 @@ async function sendProfileBalance(p) {
     if (cookies.vbList.length > 0) {
       try {
         const page = await getOrCreateVboostPage(p, cookies);
-        await page.goto(VBOOST_TASKS_URL, { waitUntil: 'domcontentloaded', timeout: 35000 });
+        await page.goto(VBOOST_SOCIAL_URL, { waitUntil: 'domcontentloaded', timeout: 35000 });
         await sleep(2500);
-        const body = await page.locator('body').innerText().catch(() => '');
+        let body = await page.locator('body').innerText().catch(() => '');
         if (isVboostLoginRedirect(page.url(), body)) {
           vbText = 'EXPIRED / perlu login';
         } else {
+          await openVboostInstagramTasksPage(page, p);
+          body = await page.locator('body').innerText().catch(() => '');
           vbText = 'OK (Login aktif)';
           stats = parseVboostStats(body);
         }
