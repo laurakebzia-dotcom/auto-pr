@@ -3607,7 +3607,349 @@ setInterval(() => {
 // =============================================================================
 
 let tgOffset = 0;
-let awaitingInput = null; // { type: 'pr' | 'ig', profile: string } | null
+let awaitingInput = null; // { type: 'pr' | 'vb' | 'ig' | 'x', profile: string } | null
+let activeXLogin = null; // { profile, context, page, dedicated, step, timer, attempts } | null
+
+const X_LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
+
+function maskPhone(phone) {
+  const s = String(phone || '').trim();
+  if (s.length <= 6) return '***';
+  return `${s.slice(0, 4)}***${s.slice(-3)}`;
+}
+
+async function closeActiveXLogin() {
+  const cur = activeXLogin;
+  activeXLogin = null;
+  if (!cur) return;
+  if (cur.timer) clearTimeout(cur.timer);
+  try {
+    if (cur.page && !cur.page.isClosed()) await cur.page.close().catch(() => {});
+  } catch {
+    // ignore
+  }
+  try {
+    if (cur.context) await cur.context.close().catch(() => {});
+  } catch {
+    // ignore
+  }
+  try {
+    if (cur.dedicated) await cur.dedicated.close().catch(() => {});
+  } catch {
+    // ignore
+  }
+  await maybeCloseSharedBrowser();
+}
+
+function resetXLoginTimer() {
+  if (!activeXLogin) return;
+  if (activeXLogin.timer) clearTimeout(activeXLogin.timer);
+  activeXLogin.timer = setTimeout(async () => {
+    const pName = activeXLogin?.profile || '';
+    await closeActiveXLogin();
+    if (pName) {
+      await notify(`⏳ Sesi /loginx untuk "${pName}" kedaluwarsa (5 menit tidak ada balasan). Ditutup otomatis untuk hemat RAM.`);
+    }
+  }, X_LOGIN_TIMEOUT_MS);
+  activeXLogin.timer.unref?.();
+}
+
+async function trySaveXCookiesFromSession(session) {
+  if (!session?.context) return false;
+  const p = profiles.get(session.profile);
+  if (!p) return false;
+  const all = await session.context.cookies(['https://x.com', 'https://twitter.com']).catch(() => []);
+  const xCookies = all.filter((c) => c && /(?:^|\.)(x|twitter)\.com$/i.test(String(c.domain || '').trim()));
+  const hasAuthToken = xCookies.some((c) => c.name === 'auth_token' && c.value);
+  const hasCt0 = xCookies.some((c) => c.name === 'ct0' && c.value);
+  if (!hasAuthToken || !hasCt0) return false;
+
+  const formatted = xCookies.map((c) => ({
+    name: c.name,
+    value: c.value,
+    domain: c.domain,
+    path: c.path || '/',
+    secure: Boolean(c.secure),
+    httpOnly: Boolean(c.httpOnly),
+    sameSite: c.sameSite || 'Lax',
+    ...(c.expires && c.expires > 0 ? { expirationDate: Math.floor(c.expires) } : {}),
+  }));
+
+  writeSecureFile(p.xFile, JSON.stringify(formatted, null, 2));
+  p.xPausedUntil = 0;
+  await closeProfileContext(p);
+  return true;
+}
+
+async function detectXLoginScreen(session) {
+  const { page, context } = session;
+  const all = await context.cookies(['https://x.com', 'https://twitter.com']).catch(() => []);
+  const hasAuthToken = all.some((c) => c.name === 'auth_token' && c.value);
+  const hasCt0 = all.some((c) => c.name === 'ct0' && c.value);
+  if (hasAuthToken && hasCt0) return { step: 'success', text: '' };
+
+  const url = (page.url() || '').toLowerCase();
+  if (/^https?:\/\/(?:www\.)?x\.com\/home\b/.test(url)) return { step: 'success', text: '' };
+
+  const bodyText = await page.locator('body').innerText().catch(() => '');
+  const lower = bodyText.toLowerCase();
+
+  const hasArkose =
+    (await page.locator('iframe[src*="arkose" i], iframe[src*="funcaptcha" i], iframe[title*="challenge" i]').count().catch(() => 0)) > 0;
+  if (hasArkose || /verify you are human|authenticate your account|complete the puzzle/i.test(lower)) {
+    return { step: 'captcha', text: bodyText };
+  }
+
+  const pwdVisible = await page.locator('input[name="password"], input[type="password"]').first().isVisible().catch(() => false);
+  if (pwdVisible) return { step: 'password', text: bodyText };
+
+  const ocfInput = page.locator('input[data-testid="ocfEnterTextTextInput"], input[inputmode="numeric"], input[name="text"]').first();
+  const ocfVisible = await ocfInput.isVisible().catch(() => false);
+
+  if (
+    ocfVisible &&
+    /verification code|confirmation code|we sent you a code|enter your code|check your phone|enter the code|kode verifikasi|kode konfirmasi/i.test(lower)
+  ) {
+    return { step: 'otp', text: bodyText };
+  }
+
+  if (ocfVisible && /enter your phone number or username|unusual login|verify your identity|username or email|nomor telepon atau nama pengguna/i.test(lower)) {
+    return { step: 'text', text: bodyText };
+  }
+
+  if (
+    /wrong password|sorry, we could not find|incorrect|password salah|tidak dapat menemukan akun|suspicious|too many attempts/i.test(lower)
+  ) {
+    return { step: 'error', text: bodyText };
+  }
+
+  if (ocfVisible) {
+    return { step: 'text', text: bodyText };
+  }
+
+  return { step: 'unknown', text: bodyText };
+}
+
+async function clickXLoginSubmitButton(page) {
+  const btns = [
+    page.getByRole('button', { name: /^(next|log in|sign in|verify|confirm|submit|lanjut|masuk|verifikasi|konfirmasi)$/i }).first(),
+    page.locator('[data-testid="LoginForm_Login_Button"], [data-testid="ocfEnterTextNextButton"]').first(),
+  ];
+  for (const loc of btns) {
+    if (await loc.isVisible().catch(() => false)) {
+      await loc.click({ timeout: 8000 }).catch(() => {});
+      return true;
+    }
+  }
+  await page.keyboard.press('Enter').catch(() => {});
+  return true;
+}
+
+async function reportXLoginScreenState(session) {
+  const p = profiles.get(session.profile);
+  if (!p) {
+    await closeActiveXLogin();
+    return;
+  }
+
+  const state = await detectXLoginScreen(session);
+  if (state.step === 'success') {
+    const saved = await trySaveXCookiesFromSession(session);
+    await closeActiveXLogin();
+    if (saved) {
+      log(`[X] Login nomor HP + OTP berhasil, cookies-x.json tersimpan.`, p.name);
+      await notify(
+        `✅ [${p.name}] Login X (Twitter) berhasil! Cookies tersimpan otomatis ke cookies-x.json.\nCek status & antrean X dengan: /check ${p.name}`,
+        true
+      );
+    } else {
+      await notify(`⚠️ [${p.name}] Login X terlihat selesai tapi auth_token/ct0 belum ditemukan. Coba /setx ${p.name}.`);
+    }
+    return;
+  }
+
+  const shot = await captureSafeScreenshot(session.page);
+
+  if (state.step === 'captcha') {
+    await closeActiveXLogin();
+    await sendPhoto(
+      shot,
+      `⚠️ [${p.name}] X menampilkan verifikasi anti-bot / CAPTCHA pada IP VPS ini.\nGunakan proxy berbeda (/setproxy ${p.name} ...) atau login di HP lalu kirim cookies dengan /setx ${p.name}.`
+    );
+    return;
+  }
+
+  if (state.step === 'otp') {
+    session.step = 'otp';
+    resetXLoginTimer();
+    await sendPhoto(
+      shot,
+      `📩 [${p.name}] X meminta kode OTP!\nBalas dengan kode OTP yang masuk ke SMS/nomor HP kamu sekarang.\n(Pesan OTP akan dihapus otomatis setelah dipakai. Ketik /cancel untuk batal.)`
+    );
+    return;
+  }
+
+  if (state.step === 'password') {
+    session.step = 'password';
+    resetXLoginTimer();
+    await sendPhoto(
+      shot,
+      `🔑 [${p.name}] X meminta password akun X kamu.\nBalas dengan password sekarang (pesan akan dihapus otomatis setelah dipakai, atau /cancel).`
+    );
+    return;
+  }
+
+  if (state.step === 'text') {
+    session.step = 'text';
+    resetXLoginTimer();
+    await sendPhoto(
+      shot,
+      `👤 [${p.name}] X meminta konfirmasi tambahan (biasanya @username atau email akun X).\nBalas sesuai layar pada screenshot (atau /cancel).`
+    );
+    return;
+  }
+
+  if (state.step === 'error') {
+    await closeActiveXLogin();
+    await sendPhoto(
+      shot,
+      `❌ [${p.name}] Login X gagal. Cek screenshot (nomor salah / terlalu banyak percobaan / akun terkunci).\nCoba lagi dengan /loginx ${p.name} +62...`
+    );
+    return;
+  }
+
+  session.step = 'text';
+  resetXLoginTimer();
+  await sendPhoto(
+    shot,
+    `ℹ️ [${p.name}] Halaman login X tidak dikenali otomatis. Cek screenshot di atas — balas teks yang diminta (OTP/username/dll) atau ketik /cancel.`
+  );
+}
+
+async function startXPhoneLogin(p, rawPhone) {
+  await closeActiveXLogin();
+  const phone = String(rawPhone || '').replace(/[\s()-]+/g, '').trim();
+  if (!/^\+?\d{8,16}$/.test(phone)) {
+    activeXLogin = { profile: p.name, step: 'phone', context: null, page: null, dedicated: null, timer: null, attempts: 0 };
+    resetXLoginTimer();
+    await notify(
+      `Kirim nomor telepon akun X untuk profil "${p.name}" dengan kode negara.\nContoh: +6281234567890\n(atau ketik /cancel untuk batal)`
+    );
+    return;
+  }
+
+  const cookies = loadProfileCookies(p);
+  await notify(`⏳ [${p.name}] Membuka halaman login X untuk ${maskPhone(phone)}...`);
+
+  let targetBrowser;
+  let dedicated = null;
+  if (cookies.proxy) {
+    const executablePath = await ensureChromiumExecutable();
+    dedicated = await chromium.launch({
+      executablePath,
+      headless: HEADLESS,
+      args: LAUNCH_ARGS,
+      proxy: cookies.proxy,
+    });
+    targetBrowser = dedicated;
+  } else {
+    targetBrowser = await getSharedBrowser();
+  }
+
+  const context = await targetBrowser.newContext({
+    userAgent: USER_AGENT,
+    viewport: { width: 1366, height: 860 },
+    locale: 'en-US',
+    timezoneId: 'Asia/Jakarta',
+    deviceScaleFactor: 1,
+    hasTouch: false,
+    extraHTTPHeaders: { 'Accept-Language': 'en-US,en;q=0.9,id;q=0.8' },
+  });
+
+  const hwCores = p.name === 'default' ? 4 : randomBetween(4, 8);
+  await context.addInitScript((cores) => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+    Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en', 'id'] });
+    Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
+    Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => cores });
+    Object.defineProperty(navigator, 'deviceMemory', { get: () => cores });
+    window.chrome = { runtime: {}, loadTimes: () => ({}), csi: () => ({}) };
+  }, hwCores);
+
+  const page = await context.newPage();
+  const session = { profile: p.name, context, page, dedicated, step: 'starting', timer: null, attempts: 0 };
+  activeXLogin = session;
+  resetXLoginTimer();
+
+  try {
+    await gotoXWithRetry(p, page, 'https://x.com/i/flow/login');
+    await sleep(randomBetween(2600, 3800));
+
+    const userInput = page.locator('input[autocomplete="username"], input[name="text"]').first();
+    await userInput.waitFor({ state: 'visible', timeout: 20000 });
+    await userInput.fill(phone);
+    await sleep(randomBetween(500, 900));
+    await clickXLoginSubmitButton(page);
+    await sleep(randomBetween(3200, 4800));
+
+    log(`[X] Mengirim nomor telepon ${maskPhone(phone)} ke halaman login X...`, p.name);
+    await reportXLoginScreenState(session);
+  } catch (err) {
+    const shot = await captureSafeScreenshot(page);
+    await closeActiveXLogin();
+    await sendPhoto(shot, `❌ [${p.name}] Gagal membuka login X: ${err.message}`);
+  }
+}
+
+async function handleXLoginStepInput(text, chatId, messageId) {
+  const session = activeXLogin;
+  if (!session) return;
+  const p = profiles.get(session.profile);
+  if (!p) {
+    await closeActiveXLogin();
+    await notify('Profil tidak ditemukan.');
+    return;
+  }
+
+  // Delete sensitive OTP / password message from Telegram chat immediately
+  if ((session.step === 'otp' || session.step === 'password') && messageId) {
+    await tgCall('deleteMessage', { chat_id: chatId, message_id: messageId }).catch(() => {});
+  }
+
+  if (session.step === 'phone') {
+    await startXPhoneLogin(p, text);
+    return;
+  }
+
+  session.attempts += 1;
+  if (session.attempts > 6) {
+    await closeActiveXLogin();
+    await notify(`⚠️ [${p.name}] Terlalu banyak langkah login X. Sesi ditutup — coba lagi dengan /loginx ${p.name}.`);
+    return;
+  }
+
+  try {
+    const page = session.page;
+    const val = text.trim();
+    const inputLoc =
+      session.step === 'password'
+        ? page.locator('input[name="password"], input[type="password"]').first()
+        : page.locator('input[data-testid="ocfEnterTextTextInput"], input[inputmode="numeric"], input[name="text"], input[type="text"]').first();
+
+    await inputLoc.waitFor({ state: 'visible', timeout: 12000 });
+    await inputLoc.fill(val);
+    await sleep(randomBetween(400, 800));
+    await clickXLoginSubmitButton(page);
+    await sleep(randomBetween(3200, 4800));
+
+    await reportXLoginScreenState(session);
+  } catch (err) {
+    const shot = await captureSafeScreenshot(session.page);
+    await closeActiveXLogin();
+    await sendPhoto(shot, `❌ [${p.name}] Error saat mengirim ${session.step.toUpperCase()} ke X: ${err.message}`);
+  }
+}
+
 
 function getTotals() {
   let completed = 0;
@@ -4462,6 +4804,12 @@ async function handleTelegramUpdate(update) {
   const text = String(msg.text || '').trim();
   if (!text) return;
 
+  // Handle interactive X (Twitter) phone + OTP login reply
+  if (activeXLogin && !text.startsWith('/')) {
+    await handleXLoginStepInput(text, chatId, msg.message_id);
+    return;
+  }
+
   // Handle pasted cookie JSON
   if (awaitingInput && !text.startsWith('/')) {
     const p = profiles.get(awaitingInput.profile);
@@ -4721,9 +5069,25 @@ async function handleTelegramUpdate(update) {
           : type === 'x'
           ? 'cookies-x.json'
           : 'cookies-instagram.json';
+      const extraHint =
+        type === 'x' ? `\n\nAtau login pakai nomor HP + OTP:\n/loginx ${p.name} +6281234567890` : '';
       await notify(
-        `Kirim JSON array atau file ${fileName} untuk profil ${getPlatformBadge(p)} "${p.name}" sekarang (atau /cancel).`
+        `Kirim JSON array atau file ${fileName} untuk profil ${getPlatformBadge(p)} "${p.name}" sekarang (atau /cancel).${extraHint}`
       );
+      break;
+    }
+    case '/loginx': {
+      const p = getProfileOrFirst(args[0]);
+      if (!p) {
+        await notify(`Profil "${args[0] || ''}" tidak ditemukan. Buat dulu dengan /addprofile nama`);
+        break;
+      }
+      if (getProfilePlatform(p) === 'vboost') {
+        await notify(`Profil "${p.name}" adalah [VB] (VBoost). Login X khusus profil [PR] PR.Social.`);
+        break;
+      }
+      awaitingInput = null;
+      await startXPhoneLogin(p, args.slice(1).join(''));
       break;
     }
     case '/xmode': {
@@ -4935,6 +5299,7 @@ async function handleTelegramUpdate(update) {
     }
     case '/cancel':
       awaitingInput = null;
+      if (activeXLogin) await closeActiveXLogin();
       await notify('Dibatalkan.', true);
       break;
     case '/help':
@@ -4952,6 +5317,7 @@ async function handleTelegramUpdate(update) {
           '/setvb <nomor/nama> - Set cookies VBoost.io',
           '/setig <nomor/nama> - Set cookies IG profil',
           '/setx <nomor/nama> - Set cookies X (Twitter) profil PR',
+          '/loginx <nomor/nama> [+62...] - Login X via nomor HP + OTP',
           '/xmode <nomor/nama> all|follow|off - Mode tugas X',
           '/setproxy <nomor/nama> http://user:pass@ip:port',
           '/run 1 3  atau  /run 1,2,4  atau  /run 1-3',
@@ -5018,6 +5384,7 @@ async function shutdown(signal) {
   }
   saveGlobalState();
   await cleanupAllPendingWithdraws();
+  await closeActiveXLogin();
   await stopAllSurfing();
   await closeAllBrowsers();
   await notify(`Bot VPS multi-profil dimatikan sementara (${signal}).`, false);
