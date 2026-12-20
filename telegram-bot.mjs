@@ -3708,30 +3708,111 @@ async function detectXLoginScreen(session) {
     .locator('input[autocomplete="one-time-code"], input[data-testid="ocfEnterTextTextInput"], input[inputmode="numeric"], input[type="tel"], input[name="text"], input[type="text"]')
     .first();
   const ocfVisible = otpBoxCount >= 4 || (await ocfInput.isVisible().catch(() => false));
+  const usePwdBtn = page
+    .locator('button, [role="button"], a')
+    .filter({ hasText: /use password|use a password|gunakan kata sandi|pakai kata sandi|sign in with password|login dengan kata sandi/i })
+    .first();
+  const hasUsePassword = await usePwdBtn.isVisible().catch(() => false);
 
   if (
     otpBoxCount >= 4 ||
     (ocfVisible &&
-      /verification code|confirmation code|we sent you a code|enter your code|enter the code|check your phone|sent a code|one-time code|kode verifikasi|kode konfirmasi|kode otp/i.test(lower))
+      /verification code|confirmation code|security code|we sent you a code|enter your code|enter the code|check your phone|sent a code|one-time code|kode verifikasi|kode konfirmasi|kode keamanan|kirimkan kode|tidak menerima kode|kode otp/i.test(lower))
   ) {
-    return { step: 'otp', text: bodyText };
+    return { step: 'otp', text: bodyText, hasUsePassword };
   }
 
   if (ocfVisible && /enter your phone number or username|unusual login|verify your identity|username or email|email or username|nomor telepon atau nama pengguna/i.test(lower)) {
-    return { step: 'text', text: bodyText };
+    return { step: 'text', text: bodyText, hasUsePassword };
   }
 
   if (
-    /wrong password|sorry, we could not find|incorrect|invalid code|code has expired|password salah|tidak dapat menemukan akun|suspicious|too many attempts|something went wrong/i.test(lower)
+    /wrong password|sorry, we could not find|incorrect|invalid code|code has expired|password salah|kata sandi salah|tidak dapat menemukan akun|suspicious|too many attempts|something went wrong/i.test(lower)
   ) {
-    return { step: 'error', text: bodyText };
+    return { step: 'error', text: bodyText, hasUsePassword };
   }
 
   if (ocfVisible) {
-    return { step: 'text', text: bodyText };
+    return { step: 'text', text: bodyText, hasUsePassword };
   }
 
-  return { step: 'unknown', text: bodyText };
+  return { step: 'unknown', text: bodyText, hasUsePassword };
+}
+
+async function clickXUsePasswordButton(page) {
+  const candidates = [
+    page.locator('button, [role="button"], a').filter({
+      hasText: /use password|use a password|gunakan kata sandi|pakai kata sandi|sign in with password|login dengan kata sandi/i,
+    }).first(),
+    page.getByText(/gunakan kata sandi|use (?:a )?password/i).first(),
+  ];
+  for (const loc of candidates) {
+    if (await loc.isVisible().catch(() => false)) {
+      await loc.click({ timeout: 8000 }).catch(() => {});
+      await sleep(randomBetween(1800, 2800));
+      return true;
+    }
+  }
+  return false;
+}
+
+async function switchActiveXLoginToPassword() {
+  const session = activeXLogin;
+  if (!session || !session.page) {
+    await notify('Tidak ada sesi /loginx yang aktif.');
+    return;
+  }
+  const p = profiles.get(session.profile);
+  const clicked = await clickXUsePasswordButton(session.page);
+  if (!clicked) {
+    const shot = await captureSafeScreenshot(session.page);
+    await sendPhoto(
+      shot,
+      `⚠️ [${p?.name || session.profile}] Tombol "Gunakan kata sandi" tidak ditemukan di layar ini. Cek screenshot atau coba /loginx ${p?.name || session.profile} email_atau_username.`
+    );
+    return;
+  }
+  log('[X] Beralih ke login kata sandi ("Gunakan kata sandi")...', p?.name || session.profile);
+  await reportXLoginScreenState(session);
+}
+
+async function resendActiveXLoginOtp() {
+  const session = activeXLogin;
+  if (!session || !session.page) {
+    await notify('Tidak ada sesi /loginx yang aktif.');
+    return;
+  }
+  const p = profiles.get(session.profile);
+  const resendLoc = session.page
+    .locator('button, [role="button"], a')
+    .filter({ hasText: /kirim ulang|resend/i })
+    .first();
+  if (await resendLoc.isVisible().catch(() => false)) {
+    await resendLoc.click({ timeout: 6000 }).catch(() => {});
+    await sleep(2000);
+    resetXLoginTimer();
+    const shot = await captureSafeScreenshot(session.page);
+    await sendPhoto(
+      shot,
+      `🔄 [${p?.name || session.profile}] Permintaan kirim ulang OTP dikirim! Jika masih belum masuk, tekan "🔑 Gunakan Kata Sandi".`,
+      false,
+      getXLoginOtpKeyboard()
+    );
+  } else {
+    await notify('Tombol "Kirim ulang" tidak terlihat di layar X saat ini.');
+  }
+}
+
+function getXLoginOtpKeyboard() {
+  return {
+    inline_keyboard: [
+      [{ text: '🔑 Gunakan Kata Sandi', callback_data: 'xlogin:usepwd' }],
+      [
+        { text: '🔄 Kirim Ulang OTP', callback_data: 'xlogin:resend' },
+        { text: '❌ Batal', callback_data: 'xlogin:cancel' },
+      ],
+    ],
+  };
 }
 
 async function clickXLoginSubmitButton(page) {
@@ -3823,11 +3904,22 @@ async function reportXLoginScreenState(session) {
   }
 
   if (state.step === 'otp') {
+    if (session.preferPassword && state.hasUsePassword && !session.switchedToPwd) {
+      session.switchedToPwd = true;
+      log('[X] Mode sandi aktif — otomatis mengklik "Gunakan kata sandi"...', p.name);
+      const clicked = await clickXUsePasswordButton(session.page);
+      if (clicked) {
+        await reportXLoginScreenState(session);
+        return;
+      }
+    }
     session.step = 'otp';
     resetXLoginTimer();
     await sendPhoto(
       shot,
-      `📩 [${p.name}] X meminta kode OTP!\nBalas dengan kode OTP yang masuk ke SMS/nomor HP kamu sekarang.\n(Pesan OTP akan dihapus otomatis setelah dipakai. Ketik /cancel untuk batal.)`
+      `📩 [${p.name}] X meminta kode OTP!\nBalas dengan kode OTP jika sudah masuk.\n\nJika OTP tidak muncul, tekan tombol "🔑 Gunakan Kata Sandi" di bawah (atau ketik: sandi).`,
+      false,
+      getXLoginOtpKeyboard()
     );
     return;
   }
@@ -3869,20 +3961,40 @@ async function reportXLoginScreenState(session) {
   );
 }
 
-async function startXPhoneLogin(p, rawPhone) {
+async function startXPhoneLogin(p, rawIdentifier, opts = {}) {
   await closeActiveXLogin();
-  const phone = String(rawPhone || '').replace(/[\s()-]+/g, '').trim();
-  if (!/^\+?\d{8,16}$/.test(phone)) {
-    activeXLogin = { profile: p.name, step: 'phone', context: null, page: null, dedicated: null, timer: null, attempts: 0 };
+  const preferPassword = Boolean(opts.preferPassword);
+  const raw = String(rawIdentifier || '').trim();
+  const normalizedPhone = raw.replace(/[\s()-]+/g, '');
+  const isPhone = /^\+?\d{8,16}$/.test(normalizedPhone);
+  const isEmailOrUser = !isPhone && (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw) || /^@?[a-zA-Z0-9_]{3,20}$/.test(raw));
+
+  if (!isPhone && !isEmailOrUser) {
+    activeXLogin = {
+      profile: p.name,
+      step: 'phone',
+      preferPassword,
+      switchedToPwd: false,
+      context: null,
+      page: null,
+      dedicated: null,
+      timer: null,
+      attempts: 0,
+    };
     resetXLoginTimer();
     await notify(
-      `Kirim nomor telepon akun X untuk profil "${p.name}" dengan kode negara.\nContoh: +6281234567890\n(atau ketik /cancel untuk batal)`
+      `Kirim nomor HP (+62...), email, atau @username akun X untuk profil "${p.name}".\nContoh: +6281234567890  atau  user@gmail.com  atau  @username\n(atau ketik /cancel untuk batal)`
     );
     return;
   }
 
+  const loginValue = isPhone ? normalizedPhone : raw.replace(/^@+/, '');
+  const displayId = isPhone ? maskPhone(loginValue) : loginValue.includes('@') ? `${loginValue.slice(0, 3)}***@${loginValue.split('@')[1]}` : `@${loginValue}`;
+
   const cookies = loadProfileCookies(p);
-  await notify(`⏳ [${p.name}] Membuka halaman login X untuk ${maskPhone(phone)}...`);
+  await notify(
+    `⏳ [${p.name}] Membuka halaman login X untuk ${displayId}${preferPassword ? ' (mode kata sandi)' : ''}...`
+  );
 
   let targetBrowser;
   let dedicated = null;
@@ -3920,7 +4032,17 @@ async function startXPhoneLogin(p, rawPhone) {
   }, hwCores);
 
   const page = await context.newPage();
-  const session = { profile: p.name, context, page, dedicated, step: 'starting', timer: null, attempts: 0 };
+  const session = {
+    profile: p.name,
+    context,
+    page,
+    dedicated,
+    step: 'starting',
+    preferPassword,
+    switchedToPwd: false,
+    timer: null,
+    attempts: 0,
+  };
   activeXLogin = session;
   resetXLoginTimer();
 
@@ -3928,36 +4050,48 @@ async function startXPhoneLogin(p, rawPhone) {
     await gotoXWithRetry(p, page, 'https://x.com/i/flow/login');
     await sleep(randomBetween(2600, 3800));
 
-    // Handle X's new login UI: "See what's happening" -> click "Continue with phone" first!
-    const phoneBtn = page
-      .locator('button, [role="button"], a')
-      .filter({ hasText: /continue with phone|sign in with phone|use phone|gunakan telepon|lanjutkan dengan telepon/i })
-      .first();
+    if (isPhone) {
+      // Handle X's new login UI: "See what's happening" -> click "Continue with phone" first!
+      const phoneBtn = page
+        .locator('button, [role="button"], a')
+        .filter({ hasText: /continue with phone|sign in with phone|use phone|gunakan telepon|lanjutkan dengan telepon/i })
+        .first();
 
-    // Wait briefly until either "Continue with phone" button or an input appears
-    const deadline = Date.now() + 18000;
-    while (Date.now() < deadline) {
-      if (await phoneBtn.isVisible().catch(() => false)) {
-        log('[X] Menekan tombol "Continue with phone"...', p.name);
-        await phoneBtn.click({ timeout: 8000 }).catch(() => {});
-        await sleep(randomBetween(2000, 3200));
-        break;
+      const deadline = Date.now() + 18000;
+      while (Date.now() < deadline) {
+        if (await phoneBtn.isVisible().catch(() => false)) {
+          log('[X] Menekan tombol "Continue with phone"...', p.name);
+          await phoneBtn.click({ timeout: 8000 }).catch(() => {});
+          await sleep(randomBetween(2000, 3200));
+          break;
+        }
+        const anyVisibleInput = await page
+          .locator('input[type="tel"], input[autocomplete="username"], input[name="text"], input[placeholder*="phone" i]')
+          .first()
+          .isVisible()
+          .catch(() => false);
+        if (anyVisibleInput) break;
+        await sleep(500);
       }
-      const anyVisibleInput = await page
-        .locator('input[type="tel"], input[autocomplete="username"], input[name="text"], input[placeholder*="phone" i]')
-        .first()
-        .isVisible()
-        .catch(() => false);
-      if (anyVisibleInput) break;
-      await sleep(500);
+
+      await fillXPhoneNumberInput(page, loginValue);
+    } else {
+      // Email / username directly in "Email or username" field
+      const idInput = page
+        .locator(
+          'input[autocomplete="username"], input[name="text"], input[placeholder*="email" i], input[placeholder*="username" i], input:not([type="hidden"]):not([type="password"]):not([type="checkbox"]):not([type="radio"]):not([type="search"])'
+        )
+        .first();
+      await idInput.waitFor({ state: 'visible', timeout: 20000 });
+      await idInput.click({ timeout: 5000 }).catch(() => {});
+      await idInput.fill(loginValue);
     }
 
-    await fillXPhoneNumberInput(page, phone);
     await sleep(randomBetween(500, 900));
     await clickXLoginSubmitButton(page);
     await sleep(randomBetween(3200, 4800));
 
-    log(`[X] Mengirim nomor telepon ${maskPhone(phone)} ke halaman login X...`, p.name);
+    log(`[X] Mengirim ${displayId} ke halaman login X...`, p.name);
     await reportXLoginScreenState(session);
   } catch (err) {
     const shot = await captureSafeScreenshot(page);
@@ -3976,13 +4110,25 @@ async function handleXLoginStepInput(text, chatId, messageId) {
     return;
   }
 
+  if (session.step === 'otp') {
+    const low = text.trim().toLowerCase();
+    if (/^(sandi|password|pwd|kata sandi|pakai sandi|gunakan kata sandi|use password)$/.test(low)) {
+      await switchActiveXLoginToPassword();
+      return;
+    }
+    if (/^(resend|kirim ulang)$/.test(low)) {
+      await resendActiveXLoginOtp();
+      return;
+    }
+  }
+
   // Delete sensitive OTP / password message from Telegram chat immediately
   if ((session.step === 'otp' || session.step === 'password') && messageId) {
     await tgCall('deleteMessage', { chat_id: chatId, message_id: messageId }).catch(() => {});
   }
 
   if (session.step === 'phone') {
-    await startXPhoneLogin(p, text);
+    await startXPhoneLogin(p, text, { preferPassword: session.preferPassword });
     return;
   }
 
@@ -4537,6 +4683,20 @@ async function deleteProfileSafe(name) {
 
 async function handleAction(actionKey, chatId, messageId = null) {
   if (String(chatId) !== TELEGRAM_CHAT_ID) return;
+
+  if (actionKey === 'xlogin:usepwd') {
+    await switchActiveXLoginToPassword();
+    return;
+  }
+  if (actionKey === 'xlogin:resend') {
+    await resendActiveXLoginOtp();
+    return;
+  }
+  if (actionKey === 'xlogin:cancel') {
+    await closeActiveXLogin();
+    await notify('Login X dibatalkan.');
+    return;
+  }
 
   if (actionKey === 'cmd:pick') {
     selectedProfiles.clear();
@@ -5160,7 +5320,8 @@ async function handleTelegramUpdate(update) {
       );
       break;
     }
-    case '/loginx': {
+    case '/loginx':
+    case '/loginxp': {
       const p = getProfileOrFirst(args[0]);
       if (!p) {
         await notify(`Profil "${args[0] || ''}" tidak ditemukan. Buat dulu dengan /addprofile nama`);
@@ -5171,7 +5332,8 @@ async function handleTelegramUpdate(update) {
         break;
       }
       awaitingInput = null;
-      await startXPhoneLogin(p, args.slice(1).join(''));
+      const preferPassword = cmd === '/loginxp';
+      await startXPhoneLogin(p, args.slice(1).join(''), { preferPassword });
       break;
     }
     case '/xmode': {
@@ -5401,7 +5563,8 @@ async function handleTelegramUpdate(update) {
           '/setvb <nomor/nama> - Set cookies VBoost.io',
           '/setig <nomor/nama> - Set cookies IG profil',
           '/setx <nomor/nama> - Set cookies X (Twitter) profil PR',
-          '/loginx <nomor/nama> [+62...] - Login X via nomor HP + OTP',
+          '/loginx <nomor/nama> [+62...|email|@user] - Login X (OTP/sandi)',
+          '/loginxp <nomor/nama> [+62...|email|@user] - Login X pakai sandi',
           '/xmode <nomor/nama> all|follow|off - Mode tugas X',
           '/setproxy <nomor/nama> http://user:pass@ip:port',
           '/run 1 3  atau  /run 1,2,4  atau  /run 1-3',
