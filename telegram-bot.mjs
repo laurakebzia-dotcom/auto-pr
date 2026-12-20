@@ -689,7 +689,7 @@ async function getSharedBrowser() {
 
 async function maybeCloseSharedBrowser() {
   const anyUsingShared = Array.from(profiles.values()).some(
-    (p) => p.context && !p.dedicatedBrowser
+    (p) => (p.context && !p.dedicatedBrowser) || (p.surfContext && !p.surfDedicated) || p.withdrawInProgress
   );
   if (!anyUsingShared && sharedBrowser) {
     const b = sharedBrowser;
@@ -725,11 +725,13 @@ async function closeAllBrowsers() {
 
 function loadProfileCookies(p) {
   const prRaw = readTrimmedFile(p.prFile);
+  const vbRaw = readTrimmedFile(p.vbFile);
   const igRaw = readTrimmedFile(p.igFile);
   const proxyRaw = readTrimmedFile(p.proxyFile);
   const walletRaw = readTrimmedFile(p.walletFile);
   return {
     prRaw,
+    vbRaw,
     igRaw,
     proxyRaw,
     walletRaw,
@@ -740,6 +742,12 @@ function loadProfileCookies(p) {
           (c) => !c.domain || c.domain.toLowerCase().includes('pr.social')
         )
       : [],
+    vbHeader: vbRaw ? parseCookieHeader(vbRaw, ['vboost.io', 'vboost.ru']) : '',
+    vbList: vbRaw
+      ? parseCookieArray(vbRaw, '.vboost.io').filter(
+          (c) => !c.domain || c.domain.toLowerCase().includes('vboost')
+        )
+      : [],
     igHeader: igRaw ? parseCookieHeader(igRaw, ['instagram.com']) : '',
     igList: igRaw
       ? parseCookieArray(igRaw, '.instagram.com').filter(
@@ -747,6 +755,21 @@ function loadProfileCookies(p) {
         )
       : [],
   };
+}
+
+function getProfilePlatform(p) {
+  return p?.state?.platform === 'vboost' ? 'vboost' : 'pr';
+}
+
+function getPlatformBadge(p) {
+  return getProfilePlatform(p) === 'vboost' ? '[VB]' : '[PR]';
+}
+
+function isProfileCookieReady(p, cookies) {
+  if (getProfilePlatform(p) === 'vboost') {
+    return Boolean(cookies.vbList.length > 0 && cookies.igList.length > 0);
+  }
+  return Boolean(cookies.prHeader && cookies.igList.length > 0);
 }
 
 // =============================================================================
@@ -827,6 +850,12 @@ async function cleanupAllPendingWithdraws() {
 }
 
 async function prepareProfileWithdraw(p, customAmountRaw = null) {
+  if (getProfilePlatform(p) === 'vboost') {
+    await notify(
+      `ℹ️ [${p.name}] Profil ini memakai platform VBoost.io.\nWithdraw otomatis 2-langkah saat ini khusus profil [PR]. Untuk VBoost, cek saldo di /check ${p.name} atau tarik langsung di vboost.io/cabinet.`
+    );
+    return;
+  }
   if (p.withdrawInProgress) {
     await notify(`[${p.name}] Proses withdraw masih menunggu konfirmasi / sedang berjalan.`);
     return;
@@ -1195,6 +1224,261 @@ async function checkAutoWithdrawAlert(p, cookies) {
     );
   } catch {
     // ignore transient balance check failure
+  }
+}
+
+// =============================================================================
+// Per-Profile PR.Social Web Surfing Helper (https://pr.social/tools)
+// =============================================================================
+
+const PR_TOOLS_URL = 'https://pr.social/tools';
+const SURF_MAX_POPUP_TABS = 3;
+
+function extractSurfInfo(bodyText) {
+  const text = String(bodyText || '');
+  const codeMatch =
+    text.match(/(?:code|kode|connect|extension)[^0-9]{0,25}(\d{4}[-\s]?\d{4})/i) ||
+    text.match(/\b(\d{8})\b/);
+  const mentionsExtension = /chrome extension|pr surf|extension|apk|android app/i.test(text);
+  const mentionsSurfing = /surf|surfing|traffic|auto[- ]?visit/i.test(text);
+  return {
+    code: codeMatch ? codeMatch[1].replace(/[-\s]/g, '') : '',
+    mentionsExtension,
+    mentionsSurfing,
+  };
+}
+
+async function stopProfileSurfing(p, silent = false) {
+  p.surfActive = false;
+  if (p.surfTimer) {
+    clearInterval(p.surfTimer);
+    p.surfTimer = null;
+  }
+  const ctx = p.surfContext;
+  const ded = p.surfDedicated;
+  p.surfContext = null;
+  p.surfPage = null;
+  p.surfDedicated = null;
+  p.surfStartedAt = 0;
+  p.surfStatus = 'OFF';
+  if (ctx) await ctx.close().catch(() => {});
+  if (ded) await ded.close().catch(() => {});
+  await maybeCloseSharedBrowser();
+  if (!silent) {
+    log('Web Surfing PR.Social dihentikan.', p.name);
+  }
+}
+
+async function stopAllSurfing() {
+  for (const p of profiles.values()) {
+    if (p.surfActive || p.surfContext || p.surfDedicated) {
+      await stopProfileSurfing(p, true);
+    }
+  }
+}
+
+async function startProfileSurfing(p) {
+  if (getProfilePlatform(p) === 'vboost') {
+    await notify(`ℹ️ [${p.name}] Profil ini memakai VBoost.io. Web Surfing pr.social/tools khusus profil [PR].`);
+    return;
+  }
+  if (p.surfActive && p.surfPage && !p.surfPage.isClosed()) {
+    await notify(`[${p.name}] Web Surfing sudah aktif di ${PR_TOOLS_URL}. Gunakan /surfshot ${p.name} untuk cek layar.`);
+    return;
+  }
+
+  await stopProfileSurfing(p, true);
+
+  const cookies = loadProfileCookies(p);
+  if (!cookies.prHeader || cookies.prList.length === 0) {
+    await notify(`[${p.name}] Cookies PR.Social belum diisi. Jalankan /setpr ${p.name}`);
+    return;
+  }
+
+  p.surfActive = true;
+  p.surfStatus = 'Membuka...';
+  p.surfTabsVisited = 0;
+  p.surfCode = '';
+  p.surfStartedAt = Date.now();
+
+  try {
+    let targetBrowser;
+    if (cookies.proxy) {
+      const executablePath = await ensureChromiumExecutable();
+      p.surfDedicated = await chromium.launch({
+        executablePath,
+        headless: HEADLESS,
+        args: LAUNCH_ARGS,
+        proxy: cookies.proxy,
+      });
+      targetBrowser = p.surfDedicated;
+    } else {
+      targetBrowser = await getSharedBrowser();
+    }
+
+    const context = await targetBrowser.newContext({
+      userAgent: USER_AGENT,
+      viewport: { width: 1280, height: 820 },
+      locale: 'en-US',
+      timezoneId: 'Asia/Jakarta',
+      deviceScaleFactor: 1,
+      hasTouch: false,
+      extraHTTPHeaders: { 'Accept-Language': 'en-US,en;q=0.9,id;q=0.8' },
+    });
+
+    if (BLOCK_MEDIA) {
+      await context.route('**/*', (route) => {
+        if (route.request().resourceType() === 'media') {
+          route.abort().catch(() => {});
+        } else {
+          route.continue().catch(() => {});
+        }
+      });
+    }
+
+    await context.addCookies(toPlaywrightCookies(cookies.prList, '.pr.social'));
+
+    // Monitor any popup/surf tabs opened by PR.Social and cap count to keep RAM low
+    context.on('page', async (newPage) => {
+      if (!p.surfActive || isShuttingDown) {
+        await newPage.close().catch(() => {});
+        return;
+      }
+      if (newPage === p.surfPage) return;
+      p.surfTabsVisited += 1;
+      try {
+        await newPage.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+        await sleep(randomBetween(2000, 4000));
+        await newPage.mouse.wheel(0, randomBetween(120, 320)).catch(() => {});
+        const openPages = context.pages().filter((pg) => pg !== p.surfPage && !pg.isClosed());
+        if (openPages.length > SURF_MAX_POPUP_TABS) {
+          for (const oldPg of openPages.slice(0, openPages.length - SURF_MAX_POPUP_TABS)) {
+            await oldPg.close().catch(() => {});
+          }
+        }
+      } catch {
+        // ignore closed tab errors
+      }
+    });
+
+    const page = await context.newPage();
+    page.setDefaultTimeout(25000);
+    p.surfContext = context;
+    p.surfPage = page;
+
+    await page.goto(PR_TOOLS_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await sleep(3500);
+
+    const urlLower = page.url().toLowerCase();
+    const bodyText = await page.locator('body').innerText().catch(() => '');
+    if (
+      urlLower.includes('/login') ||
+      urlLower.includes('/signin') ||
+      (/sign in|log in/i.test(bodyText) && !/tools|surf|dashboard|balance/i.test(bodyText))
+    ) {
+      const shot = await captureSafeScreenshot(page);
+      await stopProfileSurfing(p, true);
+      await sendPhoto(
+        shot,
+        `🚨 [${p.name}] Sesi PR.Social perlu login ulang untuk Surfing. Kirim /setpr ${p.name}`
+      );
+      return;
+    }
+
+    // Try opening Surfing section / clicking Start button if shown directly on /tools
+    const clickCandidates = [
+      page.getByRole('button', { name: /start surfing|start surf|open surfing/i }).first(),
+      page.getByRole('link', { name: /surfing|pr surf/i }).first(),
+      page.getByRole('button', { name: /^surfing$/i }).first(),
+    ];
+    for (const loc of clickCandidates) {
+      if (await loc.isVisible().catch(() => false)) {
+        const disabled = await loc.isDisabled().catch(() => false);
+        if (!disabled) {
+          await loc.click({ timeout: 8000 }).catch(() => {});
+          await sleep(2500);
+          break;
+        }
+      }
+    }
+
+    // Secondary attempt for Start button after entering Surfing tab
+    const startBtn = page.getByRole('button', { name: /^(start|start surfing|begin)$/i }).first();
+    if (await startBtn.isVisible().catch(() => false)) {
+      const disabled = await startBtn.isDisabled().catch(() => false);
+      if (!disabled) {
+        await startBtn.click({ timeout: 8000 }).catch(() => {});
+        await sleep(2000);
+      }
+    }
+
+    const afterText = await page.locator('body').innerText().catch(() => '');
+    const surfInfo = extractSurfInfo(afterText);
+    p.surfCode = surfInfo.code || '';
+    p.surfStatus = surfInfo.code ? `Kode: ${surfInfo.code}` : 'Aktif';
+
+    const shot = await captureSafeScreenshot(page);
+    const lines = [
+      `🌐 [${p.name}] WEB SURFING AKTIF (${PR_TOOLS_URL})`,
+      surfInfo.code ? `Kode PR Surf terdeteksi: ${surfInfo.code}` : `Status: Tab surfing dijaga aktif 24/7`,
+    ];
+    if (surfInfo.mentionsExtension && surfInfo.code) {
+      lines.push(
+        `Catatan: Jika pr.social/tools memakai ekstensi resmi PR Surf Chrome / aplikasi Android, gunakan kode ${surfInfo.code} di atas.`
+      );
+    }
+    lines.push(`Pantau layar kapan saja lewat tombol Screenshot atau /surfshot ${p.name}.`);
+
+    await sendPhoto(shot, lines.join('\n'), false, {
+      inline_keyboard: [
+        [
+          { text: '📸 Screenshot Surf', callback_data: `surfshot:${p.name}` },
+          { text: '⏹ Stop Surf', callback_data: `surfstop:${p.name}` },
+        ],
+        [{ text: '🌐 Menu Surfing', callback_data: 'cmd:surfmenu' }],
+      ],
+    });
+    log(`Web Surfing dimulai (${PR_TOOLS_URL}${surfInfo.code ? `, kode ${surfInfo.code}` : ''}).`, p.name);
+
+    // Lightweight keep-alive & auto-advance loop every 35s
+    p.surfTimer = setInterval(async () => {
+      if (!p.surfActive || isShuttingDown) return;
+      if (!p.surfPage || p.surfPage.isClosed()) {
+        await stopProfileSurfing(p, true);
+        await notify(`⚠️ [${p.name}] Tab Web Surfing tertutup, mode surfing dihentikan.`);
+        return;
+      }
+      try {
+        const curUrl = p.surfPage.url().toLowerCase();
+        if (curUrl.includes('/login') || curUrl.includes('/signin')) {
+          const errShot = await captureSafeScreenshot(p.surfPage);
+          await stopProfileSurfing(p, true);
+          await sendPhoto(errShot, `🚨 [${p.name}] Web Surfing berhenti karena sesi PR.Social logout.`);
+          return;
+        }
+        // Subtle keep-alive movement so session stays active
+        await p.surfPage.mouse.wheel(0, randomBetween(40, 120)).catch(() => {});
+        await sleep(500);
+        await p.surfPage.mouse.wheel(0, -randomBetween(40, 120)).catch(() => {});
+
+        // Click Next/Continue/Start button if PR.Social pauses for next site
+        const nextBtn = p.surfPage
+          .getByRole('button', { name: /^(start surfing|continue|next site|next|resume)$/i })
+          .first();
+        if (await nextBtn.isVisible().catch(() => false)) {
+          const disabled = await nextBtn.isDisabled().catch(() => false);
+          if (!disabled) {
+            await nextBtn.click({ timeout: 5000 }).catch(() => {});
+          }
+        }
+      } catch {
+        // ignore transient keep-alive error
+      }
+    }, 35000);
+  } catch (err) {
+    log(`Gagal memulai Web Surfing: ${err.message}`, p.name);
+    await stopProfileSurfing(p, true);
+    await notify(`⚠️ [${p.name}] Gagal membuka Web Surfing (${PR_TOOLS_URL}): ${err.message}`);
   }
 }
 
@@ -1600,6 +1884,7 @@ let isShuttingDown = false;
 
 function defaultProfileState() {
   return {
+    platform: 'pr',
     autoRunning: AUTO_START_ENV,
     autoWithdrawMin: 0,
     stats: {
@@ -1620,6 +1905,7 @@ function loadProfileState(stateFile) {
       const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
       const def = defaultProfileState();
       return {
+        platform: parsed.platform === 'vboost' ? 'vboost' : 'pr',
         autoRunning: typeof parsed.autoRunning === 'boolean' ? parsed.autoRunning : def.autoRunning,
         autoWithdrawMin: Number.isFinite(Number(parsed.autoWithdrawMin)) ? Number(parsed.autoWithdrawMin) : 0,
         stats: { ...def.stats, ...(parsed.stats || {}) },
@@ -1643,20 +1929,27 @@ function createProfileRunner(name, opts = {}) {
   const cleanName = sanitizeProfileName(name);
   const dir = opts.dir || path.join(PROFILES_DIR, cleanName);
   const prFile = opts.prFile || path.join(dir, 'cookies-pr.json');
+  const vbFile = opts.vbFile || path.join(dir, 'cookies-vboost.json');
   const igFile = opts.igFile || path.join(dir, 'cookies-instagram.json');
   const proxyFile = opts.proxyFile || path.join(dir, 'proxy.txt');
   const walletFile = opts.walletFile || path.join(dir, 'wallet.txt');
   const stateFile = opts.stateFile || path.join(dir, 'state.json');
 
+  const loadedState = loadProfileState(stateFile);
+  if (opts.platform === 'vboost' || opts.platform === 'pr') {
+    loadedState.platform = opts.platform;
+  }
+
   const runner = {
     name: cleanName,
     dir,
     prFile,
+    vbFile,
     igFile,
     proxyFile,
     walletFile,
     stateFile,
-    state: loadProfileState(stateFile),
+    state: loadedState,
     context: null,
     page: null,
     dedicatedBrowser: null,
@@ -1669,6 +1962,15 @@ function createProfileRunner(name, opts = {}) {
     withdrawInProgress: false,
     lastWdCheckAt: 0,
     wdAlertBalance: 0,
+    surfActive: false,
+    surfContext: null,
+    surfPage: null,
+    surfDedicated: null,
+    surfTimer: null,
+    surfStartedAt: 0,
+    surfTabsVisited: 0,
+    surfCode: '',
+    surfStatus: 'OFF',
     skippedUntil: new Map(),
     digestCompletedSince: 0,
     loopRunning: false,
@@ -1731,8 +2033,341 @@ function ensureProfileLoop(p) {
 // Per-Profile Concurrent Worker Loop
 // =============================================================================
 
+// =============================================================================
+// VBoost.io Isolated Browser Worker (separate IG account per profile)
+// =============================================================================
+
+const VBOOST_CABINET_URL = 'https://vboost.io/cabinet';
+const VBOOST_TASKS_URL = 'https://vboost.io/cabinet/tasks';
+const VBOOST_SOCIAL_URL = 'https://vboost.io/cabinet/social';
+
+async function getOrCreateVboostPage(p, cookies) {
+  const signature = crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        plat: 'vboost',
+        vb: cookies.vbList.map((c) => `${c.name}=${c.value}`),
+        ig: cookies.igList.map((c) => `${c.name}=${c.value}`),
+        px: cookies.proxyRaw,
+      })
+    )
+    .digest('hex');
+
+  if (
+    p.context &&
+    p.page &&
+    p.cookieSignature === signature &&
+    p.tasksSinceLaunch < BROWSER_RECYCLE_AFTER
+  ) {
+    try {
+      if (!p.page.isClosed()) return p.page;
+    } catch {
+      // recreate below
+    }
+  }
+
+  await closeProfileContext(p);
+
+  let targetBrowser;
+  let dedicated = null;
+  if (cookies.proxy) {
+    const executablePath = await ensureChromiumExecutable();
+    log(`[VB] Membuka browser terisolasi dengan proxy ${cookies.proxy.server}...`, p.name);
+    dedicated = await chromium.launch({
+      executablePath,
+      headless: HEADLESS,
+      args: LAUNCH_ARGS,
+      proxy: cookies.proxy,
+    });
+    targetBrowser = dedicated;
+  } else {
+    targetBrowser = await getSharedBrowser();
+  }
+
+  const context = await targetBrowser.newContext({
+    userAgent: USER_AGENT,
+    viewport: { width: 1366, height: 860 },
+    locale: 'en-US',
+    timezoneId: 'Asia/Jakarta',
+    deviceScaleFactor: 1,
+    hasTouch: false,
+    extraHTTPHeaders: { 'Accept-Language': 'en-US,en;q=0.9,id;q=0.8' },
+  });
+
+  if (BLOCK_MEDIA) {
+    await context.route('**/*', (route) => {
+      if (route.request().resourceType() === 'media') {
+        route.abort().catch(() => {});
+      } else {
+        route.continue().catch(() => {});
+      }
+    });
+  }
+
+  const hwCores = randomBetween(4, 8);
+  await context.addInitScript((cores) => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+    Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en', 'id'] });
+    Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
+    Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => cores });
+    Object.defineProperty(navigator, 'deviceMemory', { get: () => cores });
+  }, hwCores);
+
+  await context.addCookies([
+    ...toPlaywrightCookies(cookies.vbList, '.vboost.io'),
+    ...toPlaywrightCookies(cookies.igList, '.instagram.com'),
+  ]);
+
+  const page = await context.newPage();
+  page.setDefaultTimeout(25000);
+
+  p.context = context;
+  p.page = page;
+  p.dedicatedBrowser = dedicated;
+  p.cookieSignature = signature;
+  p.tasksSinceLaunch = 0;
+  return page;
+}
+
+function isVboostLoginRedirect(url, bodyText) {
+  const u = String(url || '').toLowerCase();
+  const t = String(bodyText || '');
+  if (u.includes('auth=login') || u.includes('/login') || u.includes('/signin')) return true;
+  if (/sign in|log in|create account|forgot password/i.test(t) && !/balance|tasks|withdraw|cabinet|earnings/i.test(t)) {
+    return true;
+  }
+  return false;
+}
+
+async function runVboostProfileCycle(p, cookies) {
+  p.currentTaskLabel = '[VB] Scan tugas...';
+  const page = await getOrCreateVboostPage(p, cookies);
+
+  const curUrl = page.url().toLowerCase();
+  if (!curUrl.includes('vboost.io/cabinet')) {
+    await page.goto(VBOOST_TASKS_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await sleep(randomBetween(3000, 4500));
+  } else {
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+    await sleep(randomBetween(2500, 3800));
+  }
+
+  let bodyText = await page.locator('body').innerText().catch(() => '');
+  if (isVboostLoginRedirect(page.url(), bodyText)) {
+    const shot = await captureSafeScreenshot(page);
+    p.state.autoRunning = false;
+    saveProfileState(p);
+    await closeProfileContext(p);
+    await sendPhoto(
+      shot,
+      `🚨 [${p.name}] [VB] Cookie VBoost.io tidak valid / logout!\nKirim /setvb ${p.name} lalu /run ${p.name}.`,
+      true
+    );
+    return;
+  }
+
+  // Try clicking Instagram filter/tab if shown on /cabinet/tasks or /cabinet/social
+  const igTab = page
+    .locator('a, button, [role="tab"]')
+    .filter({ hasText: /^instagram$|^ig$|instagram/i })
+    .first();
+  if (await igTab.isVisible().catch(() => false)) {
+    const href = await igTab.getAttribute('href').catch(() => null);
+    if (!href || /social|task|ig|instagram/i.test(href)) {
+      await igTab.click({ timeout: 5000 }).catch(() => {});
+      await sleep(randomBetween(1800, 2800));
+    }
+  }
+
+  bodyText = await page.locator('body').innerText().catch(() => '');
+  // If /cabinet/tasks doesn't show Instagram Follow tasks, also check /cabinet/social once
+  if (!/follow|subscribe/i.test(bodyText) && !page.url().includes('/cabinet/social')) {
+    await page.goto(VBOOST_SOCIAL_URL, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+    await sleep(randomBetween(2500, 3800));
+    bodyText = await page.locator('body').innerText().catch(() => '');
+  }
+
+  // Find candidate Instagram Follow task card/button
+  const directIgLink = page.locator('a[href*="instagram.com/"]').filter({ hasNotText: /\/p\/|\/reel\//i }).first();
+  const hasDirectIg = await directIgLink.isVisible().catch(() => false);
+  const startTaskBtn = page
+    .getByRole('button', { name: /^(follow|start|open|go|execute|perform|run|claim task|take|do task)$/i })
+    .first();
+  const hasStartBtn = await startTaskBtn.isVisible().catch(() => false);
+
+  if (!hasDirectIg && !hasStartBtn) {
+    // Send screenshot at most once every 15 minutes when layout is empty / needs manual binding
+    const now = Date.now();
+    if (now - (p.lastVbEmptyShotAt || 0) > 15 * 60 * 1000) {
+      p.lastVbEmptyShotAt = now;
+      const shot = await captureSafeScreenshot(page);
+      await sendPhoto(
+        shot,
+        `ℹ️ [${p.name}] [VB] Tidak ada tugas Follow IG terdeteksi di ${page.url()}.\nCek screenshot (mungkin antrean kosong, akun IG belum ditautkan di VBoost, atau ada verifikasi).`
+      );
+    }
+    p.currentTaskLabel = `[VB] Standby (${globalState.delaySec}d)`;
+    await sleep(globalState.delaySec * 1000);
+    return;
+  }
+
+  // Periodic warm-up scroll on this profile's separate IG account
+  if (globalState.warmupEnabled && p.tasksUntilWarmup <= 0) {
+    const wuPage = await page.context().newPage();
+    try {
+      await warmUpHomeFeed(p, wuPage, 'awal/sela VB');
+      p.tasksUntilWarmup = nextWarmupInterval();
+    } catch {
+      // ignore warm-up failure
+    } finally {
+      await wuPage.close().catch(() => {});
+    }
+  }
+
+  let igPage = null;
+  let openedPopup = false;
+  let targetUrl = '';
+  p.currentTaskLabel = '[VB] Menjalankan Follow IG...';
+
+  try {
+    if (hasDirectIg) {
+      targetUrl = await directIgLink.getAttribute('href').catch(() => '');
+      igPage = await page.context().newPage();
+      igPage.setDefaultTimeout(25000);
+      openedPopup = true;
+    } else if (hasStartBtn) {
+      const popupPromise = page.context().waitForEvent('page', { timeout: 10000 }).catch(() => null);
+      await startTaskBtn.click({ timeout: 8000 });
+      const popup = await popupPromise;
+      if (popup) {
+        igPage = popup;
+        openedPopup = true;
+        await igPage.waitForLoadState('domcontentloaded', { timeout: 20000 }).catch(() => {});
+        await sleep(2000);
+        targetUrl = igPage.url();
+      } else {
+        // Task card may reveal a direct instagram.com link after clicking Start
+        await sleep(2000);
+        const revealed = page.locator('a[href*="instagram.com/"]').first();
+        if (await revealed.isVisible().catch(() => false)) {
+          targetUrl = await revealed.getAttribute('href').catch(() => '');
+          igPage = await page.context().newPage();
+          igPage.setDefaultTimeout(25000);
+          openedPopup = true;
+        }
+      }
+    }
+
+    if (!igPage || !targetUrl || !/instagram\.com/i.test(targetUrl)) {
+      const shot = await captureSafeScreenshot(page);
+      if (Date.now() - (p.lastVbEmptyShotAt || 0) > 10 * 60 * 1000) {
+        p.lastVbEmptyShotAt = Date.now();
+        await sendPhoto(
+          shot,
+          `⚠️ [${p.name}] [VB] Link target Instagram tidak terbuka otomatis. Cek screenshot untuk memastikan format tugas VBoost.`
+        );
+      }
+      await sleep(globalState.delaySec * 1000);
+      return;
+    }
+
+    // Run our proven Follow-only executor + IG security/action-block checks
+    await executeFollowAction(p, igPage, {
+      action: FOLLOW_ONLY_ACTION,
+      target_url: targetUrl,
+      target: '',
+    });
+
+    await sleep(randomBetween(2500, 4200));
+    if (openedPopup && !igPage.isClosed()) {
+      await igPage.close().catch(() => {});
+      igPage = null;
+    }
+
+    // Return to VBoost tab and click Check / Verify / Confirm / Done / Claim
+    await page.bringToFront().catch(() => {});
+    await sleep(randomBetween(1200, 2200));
+    const verifyBtn = page
+      .getByRole('button', { name: /^(check|verify|confirm|done|complete|claim|submit|i followed)$/i })
+      .first();
+    let clickedVerify = false;
+    if (await verifyBtn.isVisible().catch(() => false)) {
+      const disabled = await verifyBtn.isDisabled().catch(() => false);
+      if (!disabled) {
+        await verifyBtn.click({ timeout: 8000 }).catch(() => {});
+        clickedVerify = true;
+        await sleep(randomBetween(3000, 4500));
+      }
+    }
+
+    p.tasksSinceLaunch += 1;
+    p.tasksUntilWarmup -= 1;
+    p.consecutiveActionBlocked = 0;
+
+    if (clickedVerify) {
+      p.state.stats.completed += 1;
+      p.state.stats.lastTaskAt = `${nowTimeStr()} (VB Follow)`;
+      p.state.stats.lastError = null;
+      saveProfileState(p);
+      log(`[VB] Follow selesai & diverifikasi (${targetUrl}).`, p.name);
+      if (globalState.notifyEachTask) {
+        await notify(`✅ [${p.name}] [VB] Follow IG terverifikasi! Total: ${p.state.stats.completed}`);
+      }
+    } else {
+      log(`[VB] Follow dilakukan (${targetUrl}), tombol Check belum terlihat.`, p.name);
+    }
+  } catch (taskErr) {
+    const errCode = taskErr.code || '';
+    const errMsg = taskErr.message || String(taskErr);
+    log(`[VB] Gagal tugas IG: ${errCode ? `${errCode} - ` : ''}${errMsg}`, p.name);
+    p.state.stats.failed += 1;
+    p.state.stats.lastError = errMsg.slice(0, 180);
+    saveProfileState(p);
+
+    const errShot = await captureSafeScreenshot(igPage && !igPage.isClosed() ? igPage : page);
+    if (errCode === 'IG_ACTION_BLOCKED') {
+      p.consecutiveActionBlocked += 1;
+      await closeProfileContext(p);
+      if (p.consecutiveActionBlocked >= MAX_CONSECUTIVE_ACTION_BLOCKED) {
+        p.state.autoRunning = false;
+        saveProfileState(p);
+        await sendPhoto(
+          errShot,
+          `🚨 [${p.name}] [VB] BERHENTI AMAN: IG_ACTION_BLOCKED ${p.consecutiveActionBlocked}x berturut-turut\n${errMsg}`,
+          true
+        );
+      } else {
+        await sendPhoto(
+          errShot,
+          `⚠️ [${p.name}] [VB] IG_ACTION_BLOCKED (${p.consecutiveActionBlocked}/${MAX_CONSECUTIVE_ACTION_BLOCKED})\n${errMsg}`
+        );
+      }
+    } else if (/IG_CHALLENGE_REQUIRED|IG_LOGIN_REQUIRED/i.test(errCode)) {
+      p.state.autoRunning = false;
+      saveProfileState(p);
+      await closeProfileContext(p);
+      await sendPhoto(
+        errShot,
+        `🚨 [${p.name}] [VB] BERHENTI AMAN (${errCode}):\n${errMsg}`,
+        true
+      );
+    } else if (errShot) {
+      await sendPhoto(errShot, `⚠️ [${p.name}] [VB] Error tugas:\n${errMsg}`);
+    }
+  } finally {
+    if (openedPopup && igPage && !igPage.isClosed()) {
+      await igPage.close().catch(() => {});
+    }
+  }
+
+  const delayMs = globalState.delaySec * 1000 + randomBetween(1000, 3500);
+  p.currentTaskLabel = `[VB] Jeda ${Math.round(delayMs / 1000)}d`;
+  await sleep(delayMs);
+}
+
 async function runProfileLoop(p) {
-  log('Worker profil aktif (siap jalan paralel).', p.name);
+  log(`Worker profil aktif (${getPlatformBadge(p)}, siap jalan paralel).`, p.name);
   // Stagger startup slightly so simultaneous profiles don't hit API at the exact same millisecond
   await sleep(randomBetween(500, 2500));
 
@@ -1744,6 +2379,25 @@ async function runProfileLoop(p) {
     }
 
     const cookies = loadProfileCookies(p);
+    if (getProfilePlatform(p) === 'vboost') {
+      if (cookies.vbList.length === 0 || cookies.igList.length === 0) {
+        p.currentTaskLabel = '[VB] Menunggu cookies';
+        p.state.stats.lastError = 'cookies-vboost.json / cookies-instagram.json belum diisi';
+        await sleep(15000);
+        continue;
+      }
+      p.stopRequested = false;
+      try {
+        await runVboostProfileCycle(p, cookies);
+      } catch (vbErr) {
+        log(`[VB] Loop error: ${vbErr.message}`, p.name);
+        p.state.stats.lastError = vbErr.message.slice(0, 180);
+        saveProfileState(p);
+        await sleep(12000);
+      }
+      continue;
+    }
+
     if (!cookies.prHeader || cookies.igList.length === 0) {
       p.currentTaskLabel = 'Menunggu cookies';
       p.state.stats.lastError = 'cookies-pr.json / cookies-instagram.json belum diisi';
@@ -2143,8 +2797,9 @@ function buildStatusMessage(extraHeader = '') {
       const icon = p.state.autoRunning ? '🟢' : '⏸';
       const px = maskProxy(readTrimmedFile(p.proxyFile));
       const pxShort = px === 'Direct (IP VPS)' ? 'Direct' : 'Proxy';
+      const surfBadge = p.surfActive ? ' 🌐' : '';
       lines.push(
-        `${i + 1}. ${icon} ${p.name} [${pxShort}] — ${p.currentTaskLabel} | ✅${p.state.stats.completed} $${p.state.stats.earnedUsd.toFixed(4)}`
+        `${i + 1}. ${icon} ${getPlatformBadge(p)} ${p.name} [${pxShort}]${surfBadge} — ${p.currentTaskLabel} | ✅${p.state.stats.completed} $${p.state.stats.earnedUsd.toFixed(4)}`
       );
     });
   }
@@ -2164,18 +2819,19 @@ function getMainKeyboard() {
         { text: `👥 Profil (${t.total})`, callback_data: 'cmd:profiles' },
       ],
       [
+        { text: '🌐 Surf Web', callback_data: 'cmd:surfmenu' },
         { text: '🗑 Hapus Profil', callback_data: 'cmd:delmenu' },
+      ],
+      [
         { text: '💰 Cek Saldo', callback_data: 'cmd:balanceall' },
-      ],
-      [
         { text: '💸 Withdraw Semua', callback_data: 'cmd:wdall' },
+      ],
+      [
         { text: `🔔 Notif: ${globalState.notifyEachTask ? 'ON' : 'OFF'}`, callback_data: 'toggle:notify' },
-      ],
-      [
         { text: `🌀 Warm-Up: ${globalState.warmupEnabled ? 'ON' : 'OFF'}`, callback_data: 'toggle:warmup' },
-        { text: '📝 Log Terakhir', callback_data: 'cmd:log' },
       ],
       [
+        { text: '📝 Log Terakhir', callback_data: 'cmd:log' },
         { text: '♻️ Restart Browser', callback_data: 'cmd:recycle' },
       ],
     ],
@@ -2188,7 +2844,7 @@ function getProfilesKeyboard() {
   list.forEach((p, i) => {
     rows.push([
       {
-        text: `${p.state.autoRunning ? '⏸' : '▶️'} ${i + 1}. ${p.name}`,
+        text: `${p.state.autoRunning ? '⏸' : '▶️'} ${i + 1}. ${getPlatformBadge(p)} ${p.name}`,
         callback_data: p.state.autoRunning ? `pstop:${p.name}` : `prun:${p.name}`,
       },
       { text: '📸', callback_data: `pscreen:${p.name}` },
@@ -2213,14 +2869,14 @@ function buildPickerView() {
     '',
   ];
   if (list.length === 0) {
-    lines.push('Belum ada profil. Tambah dulu dengan /addprofile nama');
+    lines.push('Belum ada profil. Tambah dulu dengan /addprofile nama atau /addvboost nama');
   } else {
     list.forEach((p, i) => {
       const checked = selectedProfiles.has(p.name);
       const c = loadProfileCookies(p);
-      const ready = c.prHeader && c.igList.length > 0 ? 'Cookie OK' : 'Cookie Belum';
+      const ready = isProfileCookieReady(p, c) ? 'Cookie OK' : 'Cookie Belum';
       lines.push(
-        `${checked ? '☑️' : '⬜'} ${i + 1}. ${p.name} — ${p.state.autoRunning ? 'AKTIF' : 'JEDA'} | ${ready}`
+        `${checked ? '☑️' : '⬜'} ${i + 1}. ${getPlatformBadge(p)} ${p.name} — ${p.state.autoRunning ? 'AKTIF' : 'JEDA'} | ${ready}`
       );
     });
   }
@@ -2233,7 +2889,7 @@ function buildPickerView() {
       const p = list[j];
       const checked = selectedProfiles.has(p.name);
       row.push({
-        text: `${checked ? '☑️' : '⬜'} ${j + 1}. ${p.name}`,
+        text: `${checked ? '☑️' : '⬜'} ${j + 1}. ${getPlatformBadge(p)} ${p.name}`,
         callback_data: `picktoggle:${p.name}`,
       });
     }
@@ -2266,8 +2922,8 @@ function buildDeleteMenuView() {
   } else {
     list.forEach((p, i) => {
       const c = loadProfileCookies(p);
-      const ready = c.prHeader && c.igList.length > 0 ? 'Cookie OK' : 'Cookie Belum';
-      lines.push(`${i + 1}. ${p.name} — ${p.state.autoRunning ? 'AKTIF' : 'JEDA'} | ${ready}`);
+      const ready = isProfileCookieReady(p, c) ? 'Cookie OK' : 'Cookie Belum';
+      lines.push(`${i + 1}. ${getPlatformBadge(p)} ${p.name} — ${p.state.autoRunning ? 'AKTIF' : 'JEDA'} | ${ready}`);
     });
   }
   lines.push('', 'Cepat via teks: /delprofile 2  atau  /delprofile akun2');
@@ -2276,7 +2932,7 @@ function buildDeleteMenuView() {
   list.forEach((p, i) => {
     rows.push([
       {
-        text: `🗑 Hapus ${i + 1}. ${p.name} (${p.state.autoRunning ? 'AKTIF' : 'JEDA'})`,
+        text: `🗑 Hapus ${i + 1}. ${getPlatformBadge(p)} ${p.name} (${p.state.autoRunning ? 'AKTIF' : 'JEDA'})`,
         callback_data: `pdelask:${p.name}`,
       },
     ]);
@@ -2285,6 +2941,44 @@ function buildDeleteMenuView() {
     { text: '👥 Daftar Profil', callback_data: 'cmd:profiles' },
     { text: '⬅️ Menu Utama', callback_data: 'cmd:status' },
   ]);
+
+  return { text: lines.join('\n'), markup: { inline_keyboard: rows } };
+}
+
+function buildSurfMenuView() {
+  const list = getOrderedProfiles();
+  const lines = [
+    `🌐 MODE WEB SURFING (${PR_TOOLS_URL})`,
+    'Buka & jaga sesi surfing PR.Social per profil (terpisah dari Follow IG):',
+    '',
+  ];
+  if (list.length === 0) {
+    lines.push('Belum ada profil. Tambah dulu dengan /addprofile nama');
+  } else {
+    list.forEach((p, i) => {
+      const icon = p.surfActive ? '🟢' : '⏹';
+      const detail = p.surfActive
+        ? `${p.surfStatus} | Tab: ${p.surfTabsVisited}`
+        : 'OFF';
+      lines.push(`${i + 1}. ${icon} ${p.name} — ${detail}`);
+    });
+  }
+  lines.push('', 'Cepat via teks: /surf 1  atau  /surf 1 2  atau  /surfstop all');
+
+  const rows = [];
+  list.forEach((p, i) => {
+    rows.push([
+      {
+        text: p.surfActive ? `⏹ Stop ${i + 1}. ${p.name}` : `🌐 Start ${i + 1}. ${p.name}`,
+        callback_data: p.surfActive ? `surfstop:${p.name}` : `surfstart:${p.name}`,
+      },
+      { text: '📸', callback_data: `surfshot:${p.name}` },
+    ]);
+  });
+  if (list.some((p) => p.surfActive)) {
+    rows.push([{ text: '⏹ Stop Semua Surf', callback_data: 'cmd:surfstopall' }]);
+  }
+  rows.push([{ text: '⬅️ Kembali ke Menu', callback_data: 'cmd:status' }]);
 
   return { text: lines.join('\n'), markup: { inline_keyboard: rows } };
 }
@@ -2376,6 +3070,40 @@ async function downloadTelegramFile(fileId) {
 
 async function sendProfileBalance(p) {
   const cookies = loadProfileCookies(p);
+  if (getProfilePlatform(p) === 'vboost') {
+    let igText = 'BELUM';
+    if (cookies.igHeader) {
+      const igOnly = await verifyLogins({ ...cookies, prHeader: '' });
+      igText = igOnly.igOk ? `OK (@${igOnly.igUsername})` : 'GAGAL';
+    }
+    let vbText = cookies.vbList.length > 0 ? 'Cookie ada' : 'BELUM';
+    let cabinetSnippet = '';
+    if (cookies.vbList.length > 0) {
+      try {
+        const page = await getOrCreateVboostPage(p, cookies);
+        await page.goto(VBOOST_CABINET_URL, { waitUntil: 'domcontentloaded', timeout: 35000 });
+        await sleep(2500);
+        const body = await page.locator('body').innerText().catch(() => '');
+        if (isVboostLoginRedirect(page.url(), body)) {
+          vbText = 'EXPIRED / perlu login';
+        } else {
+          vbText = 'OK (Login aktif)';
+          cabinetSnippet = body.replace(/\s+/g, ' ').trim().slice(0, 180);
+        }
+      } catch (err) {
+        vbText = `Error: ${err.message}`;
+      }
+    }
+    const lines = [
+      `[${p.name}] [VB] CEK AKUN VBOOST.IO`,
+      `VBoost.io: ${vbText}`,
+      `Instagram (terpisah): ${igText}`,
+      `Selesai sesi: ${p.state.stats.completed} | Jaringan: ${maskProxy(cookies.proxyRaw)}`,
+    ];
+    if (cabinetSnippet) lines.push(`Cuplikan /cabinet: ${cabinetSnippet}`);
+    return lines.join('\n');
+  }
+
   const check = await verifyLogins(cookies);
   let taskCountText = '-';
   if (check.prOk) {
@@ -2388,7 +3116,7 @@ async function sendProfileBalance(p) {
   }
   const wdMin = Number(p.state.autoWithdrawMin || 0);
   const lines = [
-    `[${p.name}] CEK AKUN & SALDO`,
+    `[${p.name}] [PR] CEK AKUN & SALDO`,
     `PR.Social: ${check.prOk ? `OK (@${check.prUser})` : 'GAGAL'}`,
     `Saldo: ${check.prBalance != null ? `$${check.prBalance}` : '-'} (Min WD: $${WITHDRAW_MIN_USD.toFixed(2)})`,
     `Wallet BEP20: ${maskWallet(cookies.walletRaw)}${wdMin >= WITHDRAW_MIN_USD ? ` | Reminder: $${wdMin.toFixed(2)}` : ''}`,
@@ -2412,6 +3140,7 @@ async function deleteProfileSafe(name) {
   const p = profiles.get(name);
   if (!p) return { ok: false, message: `Profil "${name}" tidak ditemukan.` };
   await closePendingWithdrawsForProfile(p.name);
+  await stopProfileSurfing(p, true);
   p.state.autoRunning = false;
   p.stopRequested = true;
   await closeProfileContext(p);
@@ -2528,11 +3257,13 @@ async function handleAction(actionKey, chatId, messageId = null) {
     } else {
       list.forEach((p, i) => {
         const c = loadProfileCookies(p);
-        const ready = c.prHeader && c.igList.length > 0 ? 'Cookie OK' : 'Cookie Belum';
-        lines.push(`${i + 1}. ${p.name}: ${p.state.autoRunning ? 'AKTIF' : 'JEDA'} | ${ready} | ${maskProxy(c.proxyRaw)}`);
+        const ready = isProfileCookieReady(p, c) ? 'Cookie OK' : 'Cookie Belum';
+        lines.push(
+          `${i + 1}. ${getPlatformBadge(p)} ${p.name}: ${p.state.autoRunning ? 'AKTIF' : 'JEDA'} | ${ready} | ${maskProxy(c.proxyRaw)}`
+        );
       });
     }
-    lines.push('', 'Tambah profil: /addprofile akun2', 'Pilih jalan: /pick atau /run 1 3', 'Hapus profil: /delprofile');
+    lines.push('', 'Tambah PR: /addprofile akun2', 'Tambah VBoost: /addvboost vb1', 'Pilih jalan: /pick atau /run 1 3');
     await notify(lines.join('\n'), false, getProfilesKeyboard());
     return;
   }
@@ -2552,9 +3283,9 @@ async function handleAction(actionKey, chatId, messageId = null) {
   }
 
   if (actionKey === 'cmd:wdall') {
-    const list = Array.from(profiles.values());
+    const list = Array.from(profiles.values()).filter((p) => getProfilePlatform(p) === 'pr');
     if (list.length === 0) {
-      await notify('Belum ada profil.');
+      await notify('Belum ada profil PR.Social untuk Withdraw.');
       return;
     }
     for (const p of list) {
@@ -2563,8 +3294,22 @@ async function handleAction(actionKey, chatId, messageId = null) {
     return;
   }
 
+  if (actionKey === 'cmd:surfmenu') {
+    const view = buildSurfMenuView();
+    await editOrNotify(chatId, messageId, view.text, view.markup);
+    return;
+  }
+
+  if (actionKey === 'cmd:surfstopall') {
+    await stopAllSurfing();
+    const view = buildSurfMenuView();
+    await editOrNotify(chatId, messageId, `⏹ Semua sesi Web Surfing dihentikan.\n\n${view.text}`, view.markup);
+    return;
+  }
+
   if (actionKey === 'cmd:recycle') {
     await cleanupAllPendingWithdraws();
+    await stopAllSurfing();
     await closeAllBrowsers();
     await notify('Semua browser di-restart untuk membebaskan RAM.', true);
     return;
@@ -2657,6 +3402,30 @@ async function handleAction(actionKey, chatId, messageId = null) {
     await notify(await sendProfileBalance(p), false, getProfilesKeyboard());
   } else if (prefix === 'pwd') {
     await prepareProfileWithdraw(p, null);
+  } else if (prefix === 'surfstart') {
+    await startProfileSurfing(p);
+  } else if (prefix === 'surfstop') {
+    await stopProfileSurfing(p, false);
+    const view = buildSurfMenuView();
+    await editOrNotify(chatId, messageId, `⏹ Surfing [${p.name}] dihentikan.\n\n${view.text}`, view.markup);
+  } else if (prefix === 'surfshot') {
+    const shot = await captureSafeScreenshot(p.surfPage);
+    if (!shot) await notify(`[${p.name}] Belum ada layar Web Surfing aktif. Mulai lewat /surf ${p.name}`);
+    else {
+      await sendPhoto(
+        shot,
+        `Screenshot Surfing [${p.name}] (${nowTimeStr()})${p.surfCode ? ` | Kode: ${p.surfCode}` : ''} | Tab: ${p.surfTabsVisited}`,
+        false,
+        {
+          inline_keyboard: [
+            [
+              { text: '📸 Refresh', callback_data: `surfshot:${p.name}` },
+              { text: '⏹ Stop Surf', callback_data: `surfstop:${p.name}` },
+            ],
+          ],
+        }
+      );
+    }
   }
 }
 
@@ -2683,10 +3452,20 @@ async function handleTelegramUpdate(update) {
       if (awaitingInput) {
         const p = profiles.get(awaitingInput.profile);
         if (p) {
-          const target = awaitingInput.type === 'pr' ? p.prFile : p.igFile;
+          const target =
+            awaitingInput.type === 'pr'
+              ? p.prFile
+              : awaitingInput.type === 'vb'
+              ? p.vbFile
+              : p.igFile;
           writeSecureFile(target, content.trim());
-          if (awaitingInput.type === 'ig') await closeProfileContext(p);
-          const lbl = awaitingInput.type === 'pr' ? 'PR.Social' : 'Instagram';
+          if (awaitingInput.type === 'ig' || awaitingInput.type === 'vb') await closeProfileContext(p);
+          const lbl =
+            awaitingInput.type === 'pr'
+              ? 'PR.Social'
+              : awaitingInput.type === 'vb'
+              ? 'VBoost.io'
+              : 'Instagram';
           awaitingInput = null;
           await notify(`Cookies ${lbl} untuk profil "${p.name}" tersimpan! Jalankan /check ${p.name}`, true);
           return;
@@ -2697,12 +3476,16 @@ async function handleTelegramUpdate(update) {
       if (def && fname.includes('pr')) {
         writeSecureFile(def.prFile, content.trim());
         await notify(`cookies-pr.json tersimpan ke profil "${def.name}".`, true);
+      } else if (def && (fname.includes('vb') || fname.includes('vboost'))) {
+        writeSecureFile(def.vbFile, content.trim());
+        await closeProfileContext(def);
+        await notify(`cookies-vboost.json tersimpan ke profil "${def.name}".`, true);
       } else if (def && (fname.includes('ig') || fname.includes('instagram'))) {
         writeSecureFile(def.igFile, content.trim());
         await closeProfileContext(def);
         await notify(`cookies-instagram.json tersimpan ke profil "${def.name}".`, true);
       } else {
-        await notify('Kirim /setpr <nama> atau /setig <nama> dulu sebelum mengirim file cookie.');
+        await notify('Kirim /setpr <nama>, /setvb <nama>, atau /setig <nama> dulu sebelum mengirim file cookie.');
       }
     } catch (err) {
       await notify(`Gagal menyimpan file cookie: ${err.message}`);
@@ -2722,11 +3505,27 @@ async function handleTelegramUpdate(update) {
       return;
     }
     try {
-      parseCookieHeader(text, awaitingInput.type === 'pr' ? ['pr.social'] : ['instagram.com']);
-      const target = awaitingInput.type === 'pr' ? p.prFile : p.igFile;
+      const allowedDomains =
+        awaitingInput.type === 'pr'
+          ? ['pr.social']
+          : awaitingInput.type === 'vb'
+          ? ['vboost.io', 'vboost.ru']
+          : ['instagram.com'];
+      parseCookieHeader(text, allowedDomains);
+      const target =
+        awaitingInput.type === 'pr'
+          ? p.prFile
+          : awaitingInput.type === 'vb'
+          ? p.vbFile
+          : p.igFile;
       writeSecureFile(target, text);
-      if (awaitingInput.type === 'ig') await closeProfileContext(p);
-      const lbl = awaitingInput.type === 'pr' ? 'PR.Social' : 'Instagram';
+      if (awaitingInput.type === 'ig' || awaitingInput.type === 'vb') await closeProfileContext(p);
+      const lbl =
+        awaitingInput.type === 'pr'
+          ? 'PR.Social'
+          : awaitingInput.type === 'vb'
+          ? 'VBoost.io'
+          : 'Instagram';
       awaitingInput = null;
       log(`Cookies ${lbl} diperbarui via Telegram.`, p.name);
       await notify(`Cookies ${lbl} profil "${p.name}" berhasil disimpan! Cek: /check ${p.name}`, true);
@@ -2749,30 +3548,82 @@ async function handleTelegramUpdate(update) {
     case '/akun':
       await handleAction('cmd:profiles', chatId);
       break;
-    case '/addprofile':
-    case '/addakun': {
+    case '/addvboost':
+    case '/addvb': {
       const name = sanitizeProfileName(args[0]);
       if (!name) {
-        await notify('Gunakan: /addprofile akun2 (huruf kecil/angka/_/-)');
+        await notify('Gunakan: /addvboost vb1 (huruf kecil/angka/_/-)');
         break;
       }
       if (profiles.has(name)) {
         await notify(`Profil "${name}" sudah ada.`);
         break;
       }
-      const p = createProfileRunner(name);
+      const p = createProfileRunner(name, { platform: 'vboost' });
       p.state.autoRunning = false;
       saveProfileState(p);
       ensureProfileLoop(p);
       await notify(
         [
-          `Profil browser baru "${name}" berhasil dibuat!`,
+          `Profil VBoost.io baru "${name}" berhasil dibuat! (profil & akun IG terpisah)`,
           `Langkah selanjutnya:`,
-          `1. /setpr ${name}`,
+          `1. /setvb ${name}  (kirim cookies vboost.io)`,
+          `2. /setig ${name}  (kirim cookies akun IG khusus VBoost)`,
+          `3. (Opsional) /setproxy ${name} http://user:pass@ip:port`,
+          `4. /check ${name}  lalu  /run ${name}`,
+        ].join('\n'),
+        false,
+        getProfilesKeyboard()
+      );
+      break;
+    }
+    case '/addprofile':
+    case '/addakun': {
+      const name = sanitizeProfileName(args[0]);
+      const platArg = String(args[1] || 'pr').toLowerCase();
+      const platform = platArg === 'vboost' || platArg === 'vb' ? 'vboost' : 'pr';
+      if (!name) {
+        await notify('Gunakan: /addprofile akun2  atau  /addprofile vb1 vboost');
+        break;
+      }
+      if (profiles.has(name)) {
+        await notify(`Profil "${name}" sudah ada.`);
+        break;
+      }
+      const p = createProfileRunner(name, { platform });
+      p.state.autoRunning = false;
+      saveProfileState(p);
+      ensureProfileLoop(p);
+      const step1 = platform === 'vboost' ? `1. /setvb ${name}` : `1. /setpr ${name}`;
+      await notify(
+        [
+          `Profil browser baru ${getPlatformBadge(p)} "${name}" berhasil dibuat!`,
+          `Langkah selanjutnya:`,
+          step1,
           `2. /setig ${name}`,
           `3. (Opsional) /setproxy ${name} http://user:pass@ip:port`,
           `4. /run ${name}`,
         ].join('\n'),
+        false,
+        getProfilesKeyboard()
+      );
+      break;
+    }
+    case '/setplatform': {
+      const p = findProfileByToken(args[0]);
+      const platArg = String(args[1] || '').toLowerCase();
+      if (!p || !/^(pr|prsocial|vb|vboost)$/.test(platArg)) {
+        await notify('Gunakan: /setplatform <nomor/nama> pr  atau  /setplatform <nomor/nama> vboost');
+        break;
+      }
+      const nextPlat = platArg === 'vb' || platArg === 'vboost' ? 'vboost' : 'pr';
+      p.state.autoRunning = false;
+      p.stopRequested = true;
+      p.state.platform = nextPlat;
+      saveProfileState(p);
+      await closeProfileContext(p);
+      await notify(
+        `Platform profil "${p.name}" diubah ke ${getPlatformBadge(p)} (${nextPlat === 'vboost' ? 'vboost.io' : 'pr.social'}).`,
         false,
         getProfilesKeyboard()
       );
@@ -2873,15 +3724,18 @@ async function handleTelegramUpdate(update) {
       break;
     }
     case '/setpr':
+    case '/setvb':
     case '/setig': {
       const p = getProfileOrFirst(args[0]);
       if (!p) {
-        await notify(`Profil "${args[0] || ''}" tidak ditemukan. Buat dulu dengan /addprofile nama`);
+        await notify(`Profil "${args[0] || ''}" tidak ditemukan. Buat dulu dengan /addprofile nama atau /addvboost vb1`);
         break;
       }
-      awaitingInput = { type: cmd === '/setpr' ? 'pr' : 'ig', profile: p.name };
+      const type = cmd === '/setpr' ? 'pr' : cmd === '/setvb' ? 'vb' : 'ig';
+      awaitingInput = { type, profile: p.name };
+      const fileName = type === 'pr' ? 'cookies-pr.json' : type === 'vb' ? 'cookies-vboost.json' : 'cookies-instagram.json';
       await notify(
-        `Kirim JSON array atau file cookies-${awaitingInput.type === 'pr' ? 'pr' : 'instagram'}.json untuk profil "${p.name}" sekarang (atau /cancel).`
+        `Kirim JSON array atau file ${fileName} untuk profil ${getPlatformBadge(p)} "${p.name}" sekarang (atau /cancel).`
       );
       break;
     }
@@ -2985,6 +3839,50 @@ async function handleTelegramUpdate(update) {
       );
       break;
     }
+    case '/surf':
+    case '/surfing': {
+      if (args.length === 0) {
+        await handleAction('cmd:surfmenu', chatId);
+        break;
+      }
+      const { selected, invalid } = resolveProfileSelection(args);
+      if (selected.length === 0) {
+        await notify(`Profil tidak ditemukan: ${invalid.join(', ')}. Cek /surf.`);
+        break;
+      }
+      for (const p of selected) {
+        await startProfileSurfing(p);
+      }
+      break;
+    }
+    case '/surfstop':
+    case '/stopsurf': {
+      if (args.length === 0 || args[0].toLowerCase() === 'all') {
+        await handleAction('cmd:surfstopall', chatId);
+        break;
+      }
+      const { selected, invalid } = resolveProfileSelection(args);
+      if (selected.length === 0) {
+        await notify(`Profil tidak ditemukan: ${invalid.join(', ')}.`);
+        break;
+      }
+      for (const p of selected) {
+        await stopProfileSurfing(p, false);
+      }
+      await notify(`⏹ Surfing dihentikan untuk: ${selected.map((p) => p.name).join(', ')}`, false, buildSurfMenuView().markup);
+      break;
+    }
+    case '/surfshot': {
+      const p = args[0]
+        ? findProfileByToken(args[0])
+        : Array.from(profiles.values()).find((x) => x.surfPage && !x.surfPage.isClosed()) || getProfileOrFirst();
+      if (!p) {
+        await notify('Profil tidak ditemukan.');
+        break;
+      }
+      await handleAction(`surfshot:${p.name}`, chatId);
+      break;
+    }
     case '/screen':
     case '/screenshot': {
       const p = args[0]
@@ -3039,22 +3937,28 @@ async function handleTelegramUpdate(update) {
     case '/help':
       await notify(
         [
-          'PERINTAH MULTI-PROFIL:',
+          'PERINTAH MULTI-PROFIL ([PR] & [VB]):',
           '/menu - Status & tombol kontrol',
           '/pick - Pilih akun 1, 2, 3, 4+ untuk dijalankan',
           '/profiles - Daftar & tombol tiap profil',
-          '/addprofile akun2 - Buat profil browser baru',
+          '/addprofile akun2 - Buat profil PR.Social',
+          '/addvboost vb1 - Buat profil VBoost.io (IG terpisah)',
+          '/setplatform <no/nama> pr|vboost - Ubah platform profil',
           '/delprofile [nomor/nama] - Mode hapus profil (konfirmasi)',
-          '/setpr <nomor/nama> - Set cookies PR.Social profil',
+          '/setpr <nomor/nama> - Set cookies PR.Social',
+          '/setvb <nomor/nama> - Set cookies VBoost.io',
           '/setig <nomor/nama> - Set cookies IG profil',
           '/setproxy <nomor/nama> http://user:pass@ip:port',
           '/run 1 3  atau  /run 1,2,4  atau  /run 1-3',
           '/stop [nomor/nama/all] - Jeda akun terpilih / semua',
+          '/surf [nomor/nama|1,2] - Web Surfing pr.social/tools',
+          '/surfstop [nomor/nama|all] - Hentikan Web Surfing',
+          '/surfshot [nomor/nama] - Screenshot tab Web Surfing',
           '/check [nomor/nama] - Cek saldo & login',
-          '/wd [nomor/nama] [nominal] - Withdraw USDT BEP20',
+          '/wd [nomor/nama] [nominal] - Withdraw USDT BEP20 (PR)',
           '/setwallet <nomor/nama> <0x...|off> - Set alamat BEP20',
           '/autowd <nomor/nama> <nominal|off> - Reminder saldo WD',
-          '/screen [nomor/nama] - Screenshot layar IG',
+          '/screen [nomor/nama] - Screenshot layar IG / VBoost',
           '/delay 8 - Jeda sukses (5-30d)',
           '/warmup on|off - Scroll beranda acak',
           '/notify on|off - Notif setiap tugas',
@@ -3109,6 +4013,7 @@ async function shutdown(signal) {
   }
   saveGlobalState();
   await cleanupAllPendingWithdraws();
+  await stopAllSurfing();
   await closeAllBrowsers();
   await notify(`Bot VPS multi-profil dimatikan sementara (${signal}).`, false);
   process.exit(0);
