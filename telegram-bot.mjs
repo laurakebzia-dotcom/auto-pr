@@ -3703,22 +3703,26 @@ async function detectXLoginScreen(session) {
   const pwdVisible = await page.locator('input[name="password"], input[type="password"]').first().isVisible().catch(() => false);
   if (pwdVisible) return { step: 'password', text: bodyText };
 
-  const ocfInput = page.locator('input[data-testid="ocfEnterTextTextInput"], input[inputmode="numeric"], input[name="text"]').first();
-  const ocfVisible = await ocfInput.isVisible().catch(() => false);
+  const otpBoxCount = await page.locator('input[maxlength="1"]:not([type="hidden"]):not([type="checkbox"])').count().catch(() => 0);
+  const ocfInput = page
+    .locator('input[autocomplete="one-time-code"], input[data-testid="ocfEnterTextTextInput"], input[inputmode="numeric"], input[type="tel"], input[name="text"], input[type="text"]')
+    .first();
+  const ocfVisible = otpBoxCount >= 4 || (await ocfInput.isVisible().catch(() => false));
 
   if (
-    ocfVisible &&
-    /verification code|confirmation code|we sent you a code|enter your code|check your phone|enter the code|kode verifikasi|kode konfirmasi/i.test(lower)
+    otpBoxCount >= 4 ||
+    (ocfVisible &&
+      /verification code|confirmation code|we sent you a code|enter your code|enter the code|check your phone|sent a code|one-time code|kode verifikasi|kode konfirmasi|kode otp/i.test(lower))
   ) {
     return { step: 'otp', text: bodyText };
   }
 
-  if (ocfVisible && /enter your phone number or username|unusual login|verify your identity|username or email|nomor telepon atau nama pengguna/i.test(lower)) {
+  if (ocfVisible && /enter your phone number or username|unusual login|verify your identity|username or email|email or username|nomor telepon atau nama pengguna/i.test(lower)) {
     return { step: 'text', text: bodyText };
   }
 
   if (
-    /wrong password|sorry, we could not find|incorrect|password salah|tidak dapat menemukan akun|suspicious|too many attempts/i.test(lower)
+    /wrong password|sorry, we could not find|incorrect|invalid code|code has expired|password salah|tidak dapat menemukan akun|suspicious|too many attempts|something went wrong/i.test(lower)
   ) {
     return { step: 'error', text: bodyText };
   }
@@ -3732,16 +3736,55 @@ async function detectXLoginScreen(session) {
 
 async function clickXLoginSubmitButton(page) {
   const btns = [
-    page.getByRole('button', { name: /^(next|log in|sign in|verify|confirm|submit|lanjut|masuk|verifikasi|konfirmasi)$/i }).first(),
+    page.getByRole('button', { name: /^(continue|next|send code|log in|sign in|verify|confirm|submit|lanjut|lanjutkan|kirim kode|masuk|verifikasi|konfirmasi)$/i }).first(),
     page.locator('[data-testid="LoginForm_Login_Button"], [data-testid="ocfEnterTextNextButton"]').first(),
+    page.locator('button[type="submit"]').first(),
   ];
   for (const loc of btns) {
     if (await loc.isVisible().catch(() => false)) {
-      await loc.click({ timeout: 8000 }).catch(() => {});
-      return true;
+      const disabled = await loc.isDisabled().catch(() => false);
+      if (!disabled) {
+        await loc.click({ timeout: 8000 }).catch(() => {});
+        return true;
+      }
     }
   }
   await page.keyboard.press('Enter').catch(() => {});
+  return true;
+}
+
+const KNOWN_DIAL_CODES = ['+62', '+60', '+65', '+63', '+66', '+84', '+91', '+81', '+82', '+44', '+1'];
+
+async function fillXPhoneNumberInput(page, phone) {
+  // Handle optional separate country code <select> dropdown (e.g. "+1" -> "+62 Indonesia")
+  const selectLoc = page.locator('select').first();
+  let numberToFill = phone;
+  if (phone.startsWith('+') && (await selectLoc.isVisible().catch(() => false))) {
+    const dial = KNOWN_DIAL_CODES.find((c) => phone.startsWith(c));
+    if (dial) {
+      const matchedVal = await selectLoc
+        .evaluate((sel, code) => {
+          const opts = Array.from(sel.options || []);
+          const found = opts.find((o) => (o.text || '').includes(code) || (o.value || '').includes(code.replace('+', '')));
+          return found ? found.value : '';
+        }, dial)
+        .catch(() => '');
+      if (matchedVal) {
+        await selectLoc.selectOption(matchedVal).catch(() => {});
+        await sleep(300);
+        numberToFill = phone.slice(dial.length);
+      }
+    }
+  }
+
+  const phoneInput = page
+    .locator(
+      'input[type="tel"], input[inputmode="tel"], input[autocomplete="tel"], input[name*="phone" i], input[autocomplete="username"], input[name="text"], input:not([type="hidden"]):not([type="password"]):not([type="checkbox"]):not([type="radio"]):not([type="search"])'
+    )
+    .first();
+  await phoneInput.waitFor({ state: 'visible', timeout: 20000 });
+  await phoneInput.click({ timeout: 5000 }).catch(() => {});
+  await phoneInput.fill(numberToFill);
   return true;
 }
 
@@ -3885,9 +3928,31 @@ async function startXPhoneLogin(p, rawPhone) {
     await gotoXWithRetry(p, page, 'https://x.com/i/flow/login');
     await sleep(randomBetween(2600, 3800));
 
-    const userInput = page.locator('input[autocomplete="username"], input[name="text"]').first();
-    await userInput.waitFor({ state: 'visible', timeout: 20000 });
-    await userInput.fill(phone);
+    // Handle X's new login UI: "See what's happening" -> click "Continue with phone" first!
+    const phoneBtn = page
+      .locator('button, [role="button"], a')
+      .filter({ hasText: /continue with phone|sign in with phone|use phone|gunakan telepon|lanjutkan dengan telepon/i })
+      .first();
+
+    // Wait briefly until either "Continue with phone" button or an input appears
+    const deadline = Date.now() + 18000;
+    while (Date.now() < deadline) {
+      if (await phoneBtn.isVisible().catch(() => false)) {
+        log('[X] Menekan tombol "Continue with phone"...', p.name);
+        await phoneBtn.click({ timeout: 8000 }).catch(() => {});
+        await sleep(randomBetween(2000, 3200));
+        break;
+      }
+      const anyVisibleInput = await page
+        .locator('input[type="tel"], input[autocomplete="username"], input[name="text"], input[placeholder*="phone" i]')
+        .first()
+        .isVisible()
+        .catch(() => false);
+      if (anyVisibleInput) break;
+      await sleep(500);
+    }
+
+    await fillXPhoneNumberInput(page, phone);
     await sleep(randomBetween(500, 900));
     await clickXLoginSubmitButton(page);
     await sleep(randomBetween(3200, 4800));
@@ -3931,13 +3996,32 @@ async function handleXLoginStepInput(text, chatId, messageId) {
   try {
     const page = session.page;
     const val = text.trim();
-    const inputLoc =
-      session.step === 'password'
-        ? page.locator('input[name="password"], input[type="password"]').first()
-        : page.locator('input[data-testid="ocfEnterTextTextInput"], input[inputmode="numeric"], input[name="text"], input[type="text"]').first();
 
-    await inputLoc.waitFor({ state: 'visible', timeout: 12000 });
-    await inputLoc.fill(val);
+    if (session.step === 'otp') {
+      const boxes = page.locator('input[maxlength="1"]:not([type="hidden"]):not([type="checkbox"])');
+      const boxCount = await boxes.count().catch(() => 0);
+      if (boxCount >= 4) {
+        const firstBox = boxes.first();
+        await firstBox.waitFor({ state: 'visible', timeout: 12000 });
+        await firstBox.click({ timeout: 5000 }).catch(() => {});
+        await page.keyboard.type(val, { delay: 120 });
+      } else {
+        const otpInput = page
+          .locator('input[autocomplete="one-time-code"], input[data-testid="ocfEnterTextTextInput"], input[inputmode="numeric"], input[type="tel"], input[name="text"], input[type="text"], input:not([type="hidden"]):not([type="password"]):not([type="checkbox"]):not([type="radio"])')
+          .first();
+        await otpInput.waitFor({ state: 'visible', timeout: 12000 });
+        await otpInput.fill(val);
+      }
+    } else {
+      const inputLoc =
+        session.step === 'password'
+          ? page.locator('input[name="password"], input[type="password"]').first()
+          : page.locator('input[data-testid="ocfEnterTextTextInput"], input[inputmode="numeric"], input[type="tel"], input[name="text"], input[type="text"], input:not([type="hidden"]):not([type="password"]):not([type="checkbox"]):not([type="radio"])').first();
+
+      await inputLoc.waitFor({ state: 'visible', timeout: 12000 });
+      await inputLoc.fill(val);
+    }
+
     await sleep(randomBetween(400, 800));
     await clickXLoginSubmitButton(page);
     await sleep(randomBetween(3200, 4800));
