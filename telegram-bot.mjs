@@ -68,7 +68,7 @@ const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID || '').trim();
 const BROWSER_RECYCLE_AFTER = Math.max(5, Number(process.env.BROWSER_RECYCLE_AFTER || 25));
 const DEFAULT_DELAY_SEC = clampDelay(Number(process.env.LOOP_DELAY_SEC || 8));
-const AUTO_START_ENV = (process.env.AUTO_START_LOOP || 'true').toLowerCase() !== 'false';
+const AUTO_START_ENV = (process.env.AUTO_START_LOOP || 'false').toLowerCase() === 'true';
 const NOTIFY_EACH_ENV = (process.env.NOTIFY_EACH_TASK || 'true').toLowerCase() !== 'false';
 const BLOCK_MEDIA = (process.env.BLOCK_MEDIA || 'true').toLowerCase() !== 'false';
 const HEADLESS = (process.env.HEADLESS || 'true').toLowerCase() !== 'false';
@@ -2031,6 +2031,92 @@ function getTotals() {
   return { completed, failed, skipped, earned, running, total: profiles.size };
 }
 
+const selectedProfiles = new Set();
+
+function getOrderedProfiles() {
+  return Array.from(profiles.values());
+}
+
+function getProfileIndex(profileName) {
+  const list = getOrderedProfiles();
+  const idx = list.findIndex((p) => p.name === profileName);
+  return idx >= 0 ? idx + 1 : 0;
+}
+
+function findProfileByToken(token) {
+  const raw = String(token || '').trim();
+  if (!raw) return null;
+  if (/^\d+$/.test(raw)) {
+    const idx = Number(raw);
+    const list = getOrderedProfiles();
+    if (idx >= 1 && idx <= list.length) return list[idx - 1];
+    return null;
+  }
+  return profiles.get(sanitizeProfileName(raw)) || null;
+}
+
+function resolveProfileSelection(tokens) {
+  const list = getOrderedProfiles();
+  const found = [];
+  const seen = new Set();
+  const invalid = [];
+
+  for (const rawToken of tokens || []) {
+    const parts = String(rawToken || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const part of parts) {
+      if (part.toLowerCase() === 'all' || part.toLowerCase() === 'semua') {
+        for (const p of list) {
+          if (!seen.has(p.name)) {
+            seen.add(p.name);
+            found.push(p);
+          }
+        }
+        continue;
+      }
+      const rangeMatch = part.match(/^(\d+)-(\d+)$/);
+      if (rangeMatch) {
+        const a = Number(rangeMatch[1]);
+        const b = Number(rangeMatch[2]);
+        const start = Math.min(a, b);
+        const end = Math.max(a, b);
+        let anyInRange = false;
+        for (let i = start; i <= end; i++) {
+          const p = list[i - 1];
+          if (p) {
+            anyInRange = true;
+            if (!seen.has(p.name)) {
+              seen.add(p.name);
+              found.push(p);
+            }
+          }
+        }
+        if (!anyInRange) invalid.push(part);
+        continue;
+      }
+      const p = findProfileByToken(part);
+      if (p) {
+        if (!seen.has(p.name)) {
+          seen.add(p.name);
+          found.push(p);
+        }
+      } else {
+        invalid.push(part);
+      }
+    }
+  }
+
+  return { selected: found, invalid };
+}
+
+function syncSelectedWithExisting() {
+  for (const name of Array.from(selectedProfiles)) {
+    if (!profiles.has(name)) selectedProfiles.delete(name);
+  }
+}
+
 function buildStatusMessage(extraHeader = '') {
   const mem = process.memoryUsage();
   const totalRam = os.totalmem();
@@ -2049,13 +2135,18 @@ function buildStatusMessage(extraHeader = '') {
     ''
   );
 
-  for (const p of profiles.values()) {
-    const icon = p.state.autoRunning ? '🟢' : '⏸';
-    const px = maskProxy(readTrimmedFile(p.proxyFile));
-    const pxShort = px === 'Direct (IP VPS)' ? 'Direct' : 'Proxy';
-    lines.push(
-      `${icon} ${p.name} [${pxShort}] — ${p.currentTaskLabel} | ✅${p.state.stats.completed} $${p.state.stats.earnedUsd.toFixed(4)}`
-    );
+  const list = getOrderedProfiles();
+  if (list.length === 0) {
+    lines.push('Belum ada profil. Tambah dengan /addprofile akun1');
+  } else {
+    list.forEach((p, i) => {
+      const icon = p.state.autoRunning ? '🟢' : '⏸';
+      const px = maskProxy(readTrimmedFile(p.proxyFile));
+      const pxShort = px === 'Direct (IP VPS)' ? 'Direct' : 'Proxy';
+      lines.push(
+        `${i + 1}. ${icon} ${p.name} [${pxShort}] — ${p.currentTaskLabel} | ✅${p.state.stats.completed} $${p.state.stats.earnedUsd.toFixed(4)}`
+      );
+    });
   }
   return lines.join('\n');
 }
@@ -2065,11 +2156,15 @@ function getMainKeyboard() {
   return {
     inline_keyboard: [
       [
-        { text: t.running < t.total ? '▶️ Start Semua' : '⏸ Pause Semua', callback_data: t.running < t.total ? 'cmd:runall' : 'cmd:stopall' },
-        { text: '📊 Status', callback_data: 'cmd:status' },
+        { text: '🎯 Pilih Akun', callback_data: 'cmd:pick' },
+        { text: '⏸ Stop Semua', callback_data: 'cmd:stopall' },
       ],
       [
+        { text: '📊 Status', callback_data: 'cmd:status' },
         { text: `👥 Profil (${t.total})`, callback_data: 'cmd:profiles' },
+      ],
+      [
+        { text: '🗑 Hapus Profil', callback_data: 'cmd:delmenu' },
         { text: '💰 Cek Saldo', callback_data: 'cmd:balanceall' },
       ],
       [
@@ -2089,19 +2184,109 @@ function getMainKeyboard() {
 
 function getProfilesKeyboard() {
   const rows = [];
-  for (const p of profiles.values()) {
+  const list = getOrderedProfiles();
+  list.forEach((p, i) => {
     rows.push([
       {
-        text: `${p.state.autoRunning ? '⏸' : '▶️'} ${p.name}`,
+        text: `${p.state.autoRunning ? '⏸' : '▶️'} ${i + 1}. ${p.name}`,
         callback_data: p.state.autoRunning ? `pstop:${p.name}` : `prun:${p.name}`,
       },
       { text: '📸', callback_data: `pscreen:${p.name}` },
       { text: '💰', callback_data: `pbal:${p.name}` },
       { text: '💸', callback_data: `pwd:${p.name}` },
     ]);
-  }
+  });
+  rows.push([
+    { text: '🎯 Pilih Akun', callback_data: 'cmd:pick' },
+    { text: '🗑 Hapus Profil', callback_data: 'cmd:delmenu' },
+  ]);
   rows.push([{ text: '⬅️ Kembali ke Menu', callback_data: 'cmd:status' }]);
   return { inline_keyboard: rows };
+}
+
+function buildPickerView() {
+  syncSelectedWithExisting();
+  const list = getOrderedProfiles();
+  const lines = [
+    '🎯 MODE PILIH AKUN (1, 2, 3, 4+)',
+    'Centang akun yang ingin dijalankan, lalu tekan tombol di bawah:',
+    '',
+  ];
+  if (list.length === 0) {
+    lines.push('Belum ada profil. Tambah dulu dengan /addprofile nama');
+  } else {
+    list.forEach((p, i) => {
+      const checked = selectedProfiles.has(p.name);
+      const c = loadProfileCookies(p);
+      const ready = c.prHeader && c.igList.length > 0 ? 'Cookie OK' : 'Cookie Belum';
+      lines.push(
+        `${checked ? '☑️' : '⬜'} ${i + 1}. ${p.name} — ${p.state.autoRunning ? 'AKTIF' : 'JEDA'} | ${ready}`
+      );
+    });
+  }
+  lines.push('', `Terpilih: ${selectedProfiles.size}/${list.length}`, 'Cepat via teks: /run 1 3  atau  /run 1,2,4');
+
+  const rows = [];
+  for (let i = 0; i < list.length; i += 2) {
+    const row = [];
+    for (let j = i; j < Math.min(i + 2, list.length); j++) {
+      const p = list[j];
+      const checked = selectedProfiles.has(p.name);
+      row.push({
+        text: `${checked ? '☑️' : '⬜'} ${j + 1}. ${p.name}`,
+        callback_data: `picktoggle:${p.name}`,
+      });
+    }
+    rows.push(row);
+  }
+  if (list.length > 0) {
+    rows.push([
+      { text: `▶️ Start Terpilih (${selectedProfiles.size})`, callback_data: 'pickrun' },
+      { text: '🔄 Hanya Terpilih', callback_data: 'pickonly' },
+    ]);
+    rows.push([
+      { text: '✅ Pilih Semua', callback_data: 'pickall' },
+      { text: '⬜ Reset Pilihan', callback_data: 'picknone' },
+    ]);
+  }
+  rows.push([{ text: '⬅️ Kembali ke Menu', callback_data: 'cmd:status' }]);
+
+  return { text: lines.join('\n'), markup: { inline_keyboard: rows } };
+}
+
+function buildDeleteMenuView() {
+  const list = getOrderedProfiles();
+  const lines = [
+    '🗑 MODE HAPUS PROFIL',
+    'Pilih profil yang ingin dihapus (ada konfirmasi sebelum terhapus permanen):',
+    '',
+  ];
+  if (list.length === 0) {
+    lines.push('Tidak ada profil tersisa.');
+  } else {
+    list.forEach((p, i) => {
+      const c = loadProfileCookies(p);
+      const ready = c.prHeader && c.igList.length > 0 ? 'Cookie OK' : 'Cookie Belum';
+      lines.push(`${i + 1}. ${p.name} — ${p.state.autoRunning ? 'AKTIF' : 'JEDA'} | ${ready}`);
+    });
+  }
+  lines.push('', 'Cepat via teks: /delprofile 2  atau  /delprofile akun2');
+
+  const rows = [];
+  list.forEach((p, i) => {
+    rows.push([
+      {
+        text: `🗑 Hapus ${i + 1}. ${p.name} (${p.state.autoRunning ? 'AKTIF' : 'JEDA'})`,
+        callback_data: `pdelask:${p.name}`,
+      },
+    ]);
+  });
+  rows.push([
+    { text: '👥 Daftar Profil', callback_data: 'cmd:profiles' },
+    { text: '⬅️ Menu Utama', callback_data: 'cmd:status' },
+  ]);
+
+  return { text: lines.join('\n'), markup: { inline_keyboard: rows } };
 }
 
 async function tgCall(method, body = {}) {
@@ -2131,6 +2316,21 @@ async function notify(text, withMenu = false, customMarkup = null) {
   if (customMarkup) payload.reply_markup = customMarkup;
   else if (withMenu) payload.reply_markup = getMainKeyboard();
   await tgCall('sendMessage', payload);
+}
+
+async function editOrNotify(chatId, messageId, text, customMarkup = null) {
+  if (!TELEGRAM_BOT_TOKEN || !chatId) return;
+  if (messageId) {
+    const res = await tgCall('editMessageText', {
+      chat_id: chatId,
+      message_id: messageId,
+      text: String(text).slice(0, 3900),
+      reply_markup: customMarkup || undefined,
+    });
+    if (res?.ok) return;
+    if (res?.description && /message is not modified/i.test(res.description)) return;
+  }
+  await notify(text, false, customMarkup);
 }
 
 async function sendPhoto(jpegBuffer, caption, withMenu = false, customMarkup = null) {
@@ -2204,12 +2404,92 @@ async function sendProfileBalance(p) {
 }
 
 function getProfileOrFirst(name) {
-  if (name) return profiles.get(sanitizeProfileName(name)) || null;
+  if (name) return findProfileByToken(name);
   return profiles.get('default') || Array.from(profiles.values())[0] || null;
 }
 
-async function handleAction(actionKey, chatId) {
+async function deleteProfileSafe(name) {
+  const p = profiles.get(name);
+  if (!p) return { ok: false, message: `Profil "${name}" tidak ditemukan.` };
+  await closePendingWithdrawsForProfile(p.name);
+  p.state.autoRunning = false;
+  p.stopRequested = true;
+  await closeProfileContext(p);
+  selectedProfiles.delete(p.name);
+  profiles.delete(p.name);
+  try {
+    fs.rmSync(p.dir, { recursive: true, force: true });
+  } catch {
+    // ignore
+  }
+  log(`Profil "${p.name}" dihapus permanen.`);
+  return { ok: true, message: `🗑 Profil "${p.name}" berhasil dihapus.` };
+}
+
+async function handleAction(actionKey, chatId, messageId = null) {
   if (String(chatId) !== TELEGRAM_CHAT_ID) return;
+
+  if (actionKey === 'cmd:pick') {
+    selectedProfiles.clear();
+    for (const p of profiles.values()) {
+      if (p.state.autoRunning) selectedProfiles.add(p.name);
+    }
+    const view = buildPickerView();
+    await notify(view.text, false, view.markup);
+    return;
+  }
+
+  if (actionKey === 'pickall') {
+    selectedProfiles.clear();
+    for (const p of profiles.values()) selectedProfiles.add(p.name);
+    const view = buildPickerView();
+    await editOrNotify(chatId, messageId, view.text, view.markup);
+    return;
+  }
+
+  if (actionKey === 'picknone') {
+    selectedProfiles.clear();
+    const view = buildPickerView();
+    await editOrNotify(chatId, messageId, view.text, view.markup);
+    return;
+  }
+
+  if (actionKey === 'pickrun' || actionKey === 'pickonly') {
+    syncSelectedWithExisting();
+    if (selectedProfiles.size === 0) {
+      await notify('Pilih minimal 1 akun dulu (centang nomor 1, 2, 3, 4+) sebelum menjalankan.');
+      return;
+    }
+    const started = [];
+    const paused = [];
+    for (const p of getOrderedProfiles()) {
+      if (selectedProfiles.has(p.name)) {
+        p.state.autoRunning = true;
+        p.stopRequested = false;
+        p.consecutiveActionBlocked = 0;
+        saveProfileState(p);
+        ensureProfileLoop(p);
+        started.push(`${getProfileIndex(p.name)}. ${p.name}`);
+      } else if (actionKey === 'pickonly' && p.state.autoRunning) {
+        p.state.autoRunning = false;
+        p.stopRequested = true;
+        p.currentTaskLabel = 'Dijeda';
+        saveProfileState(p);
+        await closeProfileContext(p);
+        paused.push(`${getProfileIndex(p.name)}. ${p.name}`);
+      }
+    }
+    const lines = [`▶️ Akun terpilih DIAKTIFKAN:\n${started.join(', ')}`];
+    if (paused.length > 0) lines.push(`\n⏸ Akun lain DIJEDA:\n${paused.join(', ')}`);
+    await notify(lines.join('\n'), true);
+    return;
+  }
+
+  if (actionKey === 'cmd:delmenu') {
+    const view = buildDeleteMenuView();
+    await editOrNotify(chatId, messageId, view.text, view.markup);
+    return;
+  }
 
   if (actionKey === 'cmd:runall') {
     for (const p of profiles.values()) {
@@ -2242,12 +2522,17 @@ async function handleAction(actionKey, chatId) {
 
   if (actionKey === 'cmd:profiles') {
     const lines = ['DAFTAR PROFIL BROWSER:'];
-    for (const p of profiles.values()) {
-      const c = loadProfileCookies(p);
-      const ready = c.prHeader && c.igList.length > 0 ? 'Cookie OK' : 'Cookie Belum';
-      lines.push(`- ${p.name}: ${p.state.autoRunning ? 'AKTIF' : 'JEDA'} | ${ready} | ${maskProxy(c.proxyRaw)}`);
+    const list = getOrderedProfiles();
+    if (list.length === 0) {
+      lines.push('Belum ada profil.');
+    } else {
+      list.forEach((p, i) => {
+        const c = loadProfileCookies(p);
+        const ready = c.prHeader && c.igList.length > 0 ? 'Cookie OK' : 'Cookie Belum';
+        lines.push(`${i + 1}. ${p.name}: ${p.state.autoRunning ? 'AKTIF' : 'JEDA'} | ${ready} | ${maskProxy(c.proxyRaw)}`);
+      });
     }
-    lines.push('', 'Tambah profil: /addprofile akun2');
+    lines.push('', 'Tambah profil: /addprofile akun2', 'Pilih jalan: /pick atau /run 1 3', 'Hapus profil: /delprofile');
     await notify(lines.join('\n'), false, getProfilesKeyboard());
     return;
   }
@@ -2308,6 +2593,44 @@ async function handleAction(actionKey, chatId) {
     await cancelProfileWithdraw(pName);
     return;
   }
+  if (prefix === 'picktoggle') {
+    if (!profiles.has(pName)) return;
+    if (selectedProfiles.has(pName)) selectedProfiles.delete(pName);
+    else selectedProfiles.add(pName);
+    const view = buildPickerView();
+    await editOrNotify(chatId, messageId, view.text, view.markup);
+    return;
+  }
+  if (prefix === 'pdelask') {
+    const p = profiles.get(pName);
+    if (!p) {
+      await notify('Profil tidak ditemukan.');
+      return;
+    }
+    const idx = getProfileIndex(p.name);
+    const confirmText = [
+      `⚠️ KONFIRMASI HAPUS PROFIL`,
+      `Profil: ${idx}. ${p.name}`,
+      `Status: ${p.state.autoRunning ? 'AKTIF (akan dihentikan dulu)' : 'JEDA'}`,
+      ``,
+      `Cookies, wallet pengaman, dan riwayat profil ini akan dihapus permanen. Yakin lanjut?`,
+    ].join('\n');
+    await editOrNotify(chatId, messageId, confirmText, {
+      inline_keyboard: [
+        [
+          { text: `⚠️ Ya, Hapus ${p.name}`, callback_data: `pdelconfirm:${p.name}` },
+          { text: '❌ Batal', callback_data: 'cmd:delmenu' },
+        ],
+      ],
+    });
+    return;
+  }
+  if (prefix === 'pdelconfirm') {
+    const res = await deleteProfileSafe(pName);
+    const view = buildDeleteMenuView();
+    await editOrNotify(chatId, messageId, `${res.message}\n\n${view.text}`, view.markup);
+    return;
+  }
 
   const p = profiles.get(pName);
   if (!p) return;
@@ -2341,9 +2664,10 @@ async function handleTelegramUpdate(update) {
   if (update.callback_query) {
     const cb = update.callback_query;
     const chatId = cb.message?.chat?.id ?? cb.from?.id;
+    const messageId = cb.message?.message_id ?? null;
     if (String(chatId) !== TELEGRAM_CHAT_ID) return;
     await tgCall('answerCallbackQuery', { callback_query_id: cb.id });
-    await handleAction(cb.data, chatId);
+    await handleAction(cb.data, chatId, messageId);
     return;
   }
 
@@ -2454,53 +2778,98 @@ async function handleTelegramUpdate(update) {
       );
       break;
     }
+    case '/pick':
+    case '/pilih':
+    case '/select': {
+      if (args.length > 0) {
+        const { selected, invalid } = resolveProfileSelection(args);
+        if (selected.length === 0) {
+          await notify(`Nomor/nama profil tidak ditemukan: ${invalid.join(', ')}. Cek /profiles.`);
+          break;
+        }
+        selectedProfiles.clear();
+        for (const p of selected) selectedProfiles.add(p.name);
+        const view = buildPickerView();
+        await notify(
+          invalid.length > 0 ? `Catatan: tidak ditemukan (${invalid.join(', ')}).\n\n${view.text}` : view.text,
+          false,
+          view.markup
+        );
+        break;
+      }
+      await handleAction('cmd:pick', chatId);
+      break;
+    }
     case '/delprofile':
-    case '/delakun': {
-      const name = sanitizeProfileName(args[0]);
-      const p = profiles.get(name);
+    case '/delakun':
+    case '/hapus': {
+      if (!args[0]) {
+        await handleAction('cmd:delmenu', chatId);
+        break;
+      }
+      const p = findProfileByToken(args[0]);
       if (!p) {
-        await notify(`Profil "${args[0] || ''}" tidak ditemukan.`);
+        await notify(`Profil "${args[0]}" tidak ditemukan. Cek /profiles atau ketik /hapus untuk pilih.`);
         break;
       }
-      if (p.state.autoRunning) {
-        await notify(`Hentikan dulu dengan /stop ${name} sebelum menghapus.`);
-        break;
-      }
-      await closeProfileContext(p);
-      profiles.delete(name);
-      try {
-        fs.rmSync(p.dir, { recursive: true, force: true });
-      } catch {
-        // ignore
-      }
-      await notify(`Profil "${name}" dihapus.`, true);
+      await handleAction(`pdelask:${p.name}`, chatId);
       break;
     }
     case '/run': {
-      if (!args[0]) {
-        await handleAction('cmd:runall', chatId);
+      if (args.length === 0) {
+        await handleAction('cmd:pick', chatId);
         break;
       }
-      const p = profiles.get(sanitizeProfileName(args[0]));
-      if (!p) {
-        await notify(`Profil "${args[0]}" tidak ditemukan. Cek /profiles.`);
+      const { selected, invalid } = resolveProfileSelection(args);
+      if (selected.length === 0) {
+        await notify(`Profil tidak ditemukan: ${invalid.join(', ')}. Cek /profiles atau gunakan /pick.`);
         break;
       }
-      await handleAction(`prun:${p.name}`, chatId);
+      const startedLabels = [];
+      for (const p of selected) {
+        p.state.autoRunning = true;
+        p.stopRequested = false;
+        p.consecutiveActionBlocked = 0;
+        saveProfileState(p);
+        ensureProfileLoop(p);
+        startedLabels.push(`${getProfileIndex(p.name)}. ${p.name}`);
+      }
+      const msg = [
+        `▶️ Menjalankan ${selected.length} akun terpilih: ${startedLabels.join(', ')}`,
+        invalid.length > 0 ? `⚠️ Tidak ditemukan: ${invalid.join(', ')}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      await notify(msg, false, getProfilesKeyboard());
       break;
     }
     case '/stop':
     case '/pause': {
-      if (!args[0]) {
+      if (args.length === 0) {
         await handleAction('cmd:stopall', chatId);
         break;
       }
-      const p = profiles.get(sanitizeProfileName(args[0]));
-      if (!p) {
-        await notify(`Profil "${args[0]}" tidak ditemukan. Cek /profiles.`);
+      const { selected, invalid } = resolveProfileSelection(args);
+      if (selected.length === 0) {
+        await notify(`Profil tidak ditemukan: ${invalid.join(', ')}. Cek /profiles.`);
         break;
       }
-      await handleAction(`pstop:${p.name}`, chatId);
+      const stoppedLabels = [];
+      for (const p of selected) {
+        p.state.autoRunning = false;
+        p.stopRequested = true;
+        p.currentTaskLabel = 'Dijeda';
+        saveProfileState(p);
+        await closeProfileContext(p);
+        stoppedLabels.push(`${getProfileIndex(p.name)}. ${p.name}`);
+      }
+      const msg = [
+        `⏸ Dijeda: ${stoppedLabels.join(', ')}`,
+        invalid.length > 0 ? `⚠️ Tidak ditemukan: ${invalid.join(', ')}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      await notify(msg, false, getProfilesKeyboard());
       break;
     }
     case '/setpr':
@@ -2517,11 +2886,10 @@ async function handleTelegramUpdate(update) {
       break;
     }
     case '/setproxy': {
-      const name = sanitizeProfileName(args[0]);
       const val = (args[1] || '').trim();
-      const p = profiles.get(name);
+      const p = findProfileByToken(args[0]);
       if (!p || !val) {
-        await notify('Gunakan: /setproxy <nama> http://user:pass@ip:port  atau  /setproxy <nama> off');
+        await notify('Gunakan: /setproxy <nomor/nama> http://user:pass@ip:port  atau  /setproxy <nomor/nama> off');
         break;
       }
       if (val.toLowerCase() === 'off' || val.toLowerCase() === 'direct') {
@@ -2546,7 +2914,7 @@ async function handleTelegramUpdate(update) {
         await handleAction('cmd:balanceall', chatId);
         break;
       }
-      const p = profiles.get(sanitizeProfileName(args[0]));
+      const p = findProfileByToken(args[0]);
       if (!p) {
         await notify(`Profil "${args[0]}" tidak ditemukan.`);
         break;
@@ -2560,7 +2928,7 @@ async function handleTelegramUpdate(update) {
         await handleAction('cmd:wdall', chatId);
         break;
       }
-      const p = profiles.get(sanitizeProfileName(args[0]));
+      const p = findProfileByToken(args[0]);
       if (!p) {
         await notify(`Profil "${args[0]}" tidak ditemukan. Cek /profiles.`);
         break;
@@ -2569,11 +2937,10 @@ async function handleTelegramUpdate(update) {
       break;
     }
     case '/setwallet': {
-      const name = sanitizeProfileName(args[0]);
       const val = (args[1] || '').trim();
-      const p = profiles.get(name);
+      const p = findProfileByToken(args[0]);
       if (!p || !val) {
-        await notify('Gunakan: /setwallet <nama> 0xAlamatBEP20Anda  atau  /setwallet <nama> off');
+        await notify('Gunakan: /setwallet <nomor/nama> 0xAlamatBEP20Anda  atau  /setwallet <nomor/nama> off');
         break;
       }
       if (val.toLowerCase() === 'off' || val.toLowerCase() === 'clear') {
@@ -2590,11 +2957,10 @@ async function handleTelegramUpdate(update) {
       break;
     }
     case '/autowd': {
-      const name = sanitizeProfileName(args[0]);
       const val = (args[1] || '').trim().toLowerCase();
-      const p = profiles.get(name);
+      const p = findProfileByToken(args[0]);
       if (!p || !val) {
-        await notify('Gunakan: /autowd <nama> 0.50  (reminder Telegram saat saldo ≥ $0.50)  atau  /autowd <nama> off');
+        await notify('Gunakan: /autowd <nomor/nama> 0.50  (reminder Telegram saat saldo ≥ $0.50)  atau  /autowd <nomor/nama> off');
         break;
       }
       if (val === 'off' || val === '0') {
@@ -2622,7 +2988,7 @@ async function handleTelegramUpdate(update) {
     case '/screen':
     case '/screenshot': {
       const p = args[0]
-        ? profiles.get(sanitizeProfileName(args[0]))
+        ? findProfileByToken(args[0])
         : Array.from(profiles.values()).find((x) => x.page && !x.page.isClosed()) || getProfileOrFirst();
       if (!p) {
         await notify('Profil tidak ditemukan.');
@@ -2675,19 +3041,20 @@ async function handleTelegramUpdate(update) {
         [
           'PERINTAH MULTI-PROFIL:',
           '/menu - Status & tombol kontrol',
+          '/pick - Pilih akun 1, 2, 3, 4+ untuk dijalankan',
           '/profiles - Daftar & tombol tiap profil',
           '/addprofile akun2 - Buat profil browser baru',
-          '/delprofile akun2 - Hapus profil',
-          '/setpr akun2 - Set cookies PR.Social profil',
-          '/setig akun2 - Set cookies IG profil',
-          '/setproxy akun2 http://user:pass@ip:port',
-          '/run [nama] - Mulai 1 / semua profil paralel',
-          '/stop [nama] - Jeda 1 / semua profil',
-          '/check [nama] - Cek saldo & login',
-          '/wd [nama] [nominal] - Withdraw USDT BEP20 (dgn konfirmasi)',
-          '/setwallet <nama> <0x...|off> - Set alamat BEP20 pengaman',
-          '/autowd <nama> <nominal|off> - Reminder saldo siap WD',
-          '/screen [nama] - Screenshot layar IG',
+          '/delprofile [nomor/nama] - Mode hapus profil (konfirmasi)',
+          '/setpr <nomor/nama> - Set cookies PR.Social profil',
+          '/setig <nomor/nama> - Set cookies IG profil',
+          '/setproxy <nomor/nama> http://user:pass@ip:port',
+          '/run 1 3  atau  /run 1,2,4  atau  /run 1-3',
+          '/stop [nomor/nama/all] - Jeda akun terpilih / semua',
+          '/check [nomor/nama] - Cek saldo & login',
+          '/wd [nomor/nama] [nominal] - Withdraw USDT BEP20',
+          '/setwallet <nomor/nama> <0x...|off> - Set alamat BEP20',
+          '/autowd <nomor/nama> <nominal|off> - Reminder saldo WD',
+          '/screen [nomor/nama] - Screenshot layar IG',
           '/delay 8 - Jeda sukses (5-30d)',
           '/warmup on|off - Scroll beranda acak',
           '/notify on|off - Notif setiap tugas',
