@@ -2395,6 +2395,86 @@ async function executeXFollowAction(p, page, order) {
   log('[X] Follow sukses dikonfirmasi di UI X!', p.name);
 }
 
+async function isInsideXNavOrSidebar(locator) {
+  return await locator
+    .evaluate((el) => Boolean(el.closest('nav, aside, [data-testid="sidebarColumn"]')))
+    .catch(() => true);
+}
+
+async function findFirstVisibleXBtn(scope, selectors, filterFn = null) {
+  for (const sel of selectors) {
+    const group = scope.locator(sel);
+    const count = Math.min(await group.count().catch(() => 0), 12);
+    for (let i = 0; i < count; i++) {
+      const loc = group.nth(i);
+      if (!(await loc.isVisible().catch(() => false))) continue;
+      if (await isInsideXNavOrSidebar(loc)) continue;
+      if (filterFn) {
+        const ok = await filterFn(loc).catch(() => false);
+        if (!ok) continue;
+      }
+      return loc;
+    }
+  }
+  return null;
+}
+
+async function findXUnlikeButton(scope) {
+  return await findFirstVisibleXBtn(scope, [
+    '[data-testid="unlike"]',
+    'button[aria-label*="Unlike" i], [role="button"][aria-label*="Unlike" i]',
+    'button[aria-label*="Liked" i], [role="button"][aria-label*="Liked" i]',
+    'button[aria-label*="Batal suka" i], [role="button"][aria-label*="Batal suka" i]',
+    'button[aria-label*="Disukai" i], [role="button"][aria-label*="Disukai" i]',
+    'button[aria-pressed="true"][aria-label*="Like" i], button[aria-pressed="true"][aria-label*="Suka" i]',
+  ]);
+}
+
+async function findXLikeButton(scope) {
+  // 1. Classic X testid
+  const classic = await findFirstVisibleXBtn(scope, ['[data-testid="like"]']);
+  if (classic) return classic;
+
+  // 2. New 2026 X aria-label selectors (e.g. "240 Likes. Like", "Like", "Suka")
+  const byAria = await findFirstVisibleXBtn(
+    scope,
+    ['button[aria-label*="Like" i], [role="button"][aria-label*="Like" i], button[aria-label*="Suka" i], [role="button"][aria-label*="Suka" i]'],
+    async (loc) => {
+      const al = (await loc.getAttribute('aria-label')) || '';
+      const pressed = await loc.getAttribute('aria-pressed');
+      if (pressed === 'true') return false;
+      if (/unlike|liked|batal|disukai|reply|repost|retweet|bookmark|share|quote|view|follow/i.test(al)) {
+        return false;
+      }
+      return /\b(like|likes|suka)\b/i.test(al);
+    }
+  );
+  if (byAria) return byAria;
+
+  // 3. Fallback: 3rd button in post engagement bar [role="group"] (Reply, Repost, Like, Bookmark, Share)
+  const groups = scope.locator('[role="group"]');
+  const gCount = Math.min(await groups.count().catch(() => 0), 6);
+  for (let i = 0; i < gCount; i++) {
+    const g = groups.nth(i);
+    if (!(await g.isVisible().catch(() => false))) continue;
+    if (await isInsideXNavOrSidebar(g)) continue;
+    const btns = g.locator('button, [role="button"]');
+    const bCount = await btns.count().catch(() => 0);
+    if (bCount >= 4 && bCount <= 6) {
+      const third = btns.nth(2);
+      if (await third.isVisible().catch(() => false)) {
+        return third;
+      }
+    }
+  }
+  return null;
+}
+
+function parseLeadingCount(str) {
+  const m = String(str || '').replace(/,/g, '').match(/(\d+)/);
+  return m ? Number(m[1]) : null;
+}
+
 async function executeXLikeAction(p, page, order) {
   const targetUrl = normalizeXTargetUrl(order.target_url, order.target, 'like');
   if (!targetUrl) throw new Error('URL target postingan X (Twitter) kosong.');
@@ -2410,8 +2490,10 @@ async function executeXLikeAction(p, page, order) {
     throw err;
   }
 
-  const primary = page.locator('[data-testid="primaryColumn"]').first();
-  await primary.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+  const primaryCol = page.locator('[data-testid="primaryColumn"]').first();
+  await primaryCol.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+  const primary = (await primaryCol.isVisible().catch(() => false)) ? primaryCol : page.locator('main').first();
+
   const bodyText = await page.locator('body').innerText().catch(() => '');
   if (/this page doesn'?t exist|this post was deleted|hmm\.\.\.this page doesn/i.test(bodyText)) {
     const err = new Error('Postingan target X tidak tersedia / dihapus.');
@@ -2421,19 +2503,41 @@ async function executeXLikeAction(p, page, order) {
 
   const statusId = extractXStatusId(targetUrl);
   const article = statusId
-    ? primary.locator('article[data-testid="tweet"]').filter({ has: page.locator(`a[href*="/status/${statusId}"]`) }).first()
-    : primary.locator('article[data-testid="tweet"]').first();
-  await article.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+    ? primary.locator('article[data-testid="tweet"], article').filter({ has: page.locator(`a[href*="/status/${statusId}"]`) }).first()
+    : primary.locator('article[data-testid="tweet"], article').first();
+  await article.waitFor({ state: 'visible', timeout: 12000 }).catch(() => {});
   const scope = (await article.isVisible().catch(() => false)) ? article : primary;
 
-  const unlikeBtn = scope.locator('[data-testid="unlike"]').first();
-  if (await unlikeBtn.isVisible().catch(() => false)) {
+  if (await findXUnlikeButton(scope)) {
     log('[X] Postingan sudah di-Like sebelumnya.', p.name);
     return;
   }
 
-  const likeBtn = scope.locator('[data-testid="like"]').first();
-  await likeBtn.waitFor({ state: 'visible', timeout: 15000 });
+  let likeBtn = null;
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline && !likeBtn) {
+    if (await findXUnlikeButton(scope)) {
+      log('[X] Postingan sudah di-Like sebelumnya.', p.name);
+      return;
+    }
+    likeBtn = await findXLikeButton(scope);
+    if (!likeBtn && scope !== primary) {
+      likeBtn = await findXLikeButton(primary);
+    }
+    if (!likeBtn) await sleep(600);
+  }
+
+  if (!likeBtn) {
+    const err = new Error(`Tombol Like X tidak ditemukan di ${page.url()}`);
+    err.code = 'X_LIKE_BTN_NOT_FOUND';
+    throw err;
+  }
+
+  const beforeAria = (await likeBtn.getAttribute('aria-label').catch(() => '')) || '';
+  const beforeText = (await likeBtn.innerText().catch(() => '')).trim();
+  const beforeCount = parseLeadingCount(beforeText || beforeAria);
+  const beforeTestId = (await likeBtn.getAttribute('data-testid').catch(() => '')) || '';
+
   await humanMoveAndClick(page, likeBtn);
 
   let liked = false;
@@ -2445,7 +2549,25 @@ async function executeXLikeAction(p, page, order) {
       err.code = postSec.code;
       throw err;
     }
-    if (await unlikeBtn.isVisible().catch(() => false)) {
+    if (await findXUnlikeButton(scope)) {
+      liked = true;
+      break;
+    }
+    if (scope !== primary && (await findXUnlikeButton(primary))) {
+      liked = true;
+      break;
+    }
+    const afterPressed = await likeBtn.getAttribute('aria-pressed').catch(() => null);
+    const afterTestId = (await likeBtn.getAttribute('data-testid').catch(() => '')) || '';
+    const afterAria = (await likeBtn.getAttribute('aria-label').catch(() => '')) || '';
+    const afterText = (await likeBtn.innerText().catch(() => '')).trim();
+    const afterCount = parseLeadingCount(afterText || afterAria);
+    if (
+      afterPressed === 'true' ||
+      (afterTestId === 'unlike' && beforeTestId !== 'unlike') ||
+      (/unlike|liked|batal|disukai/i.test(afterAria) && !/unlike|liked|batal|disukai/i.test(beforeAria)) ||
+      (beforeCount != null && afterCount != null && afterCount === beforeCount + 1)
+    ) {
       liked = true;
       break;
     }
