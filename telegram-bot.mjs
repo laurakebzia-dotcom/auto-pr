@@ -218,8 +218,42 @@ function log(msg, profileName = null) {
   if (recentLogs.length > 60) recentLogs.shift();
 }
 
+function isXPlatform(platform) {
+  return /^(x|twitter)$/i.test(String(platform || '').trim());
+}
+
 function isFollowTask(task) {
   return task && task.platform === 'instagram' && task.action === FOLLOW_ONLY_ACTION;
+}
+
+function isXFollowTask(task) {
+  return task && isXPlatform(task.platform) && /^follow/i.test(String(task.action || '').trim());
+}
+
+function isXLikeTask(task) {
+  return task && isXPlatform(task.platform) && /^like/i.test(String(task.action || '').trim());
+}
+
+function requiresScreenshotProof(task) {
+  if (!task || typeof task !== 'object') return false;
+  if (task.need_screenshot === true || task.requires_screenshot === true || task.screenshot_required === true) {
+    return true;
+  }
+  return /^screenshot$/i.test(String(task.proof_type || task.check_type || '').trim());
+}
+
+function getTaskBucket(task) {
+  if (isFollowTask(task)) return 'ig_follow';
+  if (isXFollowTask(task)) return 'x_follow';
+  if (isXLikeTask(task)) return 'x_like';
+  return '';
+}
+
+function getTaskDisplayLabel(task) {
+  const b = getTaskBucket(task);
+  if (b === 'x_follow') return 'X Follow';
+  if (b === 'x_like') return 'X Like';
+  return 'IG Follow';
 }
 
 // =============================================================================
@@ -350,8 +384,11 @@ async function verifyLogins(cookies) {
     prBalance: null,
     prToday: null,
     igSocialAccount: null,
+    xSocialAccount: null,
     igOk: false,
     igUsername: null,
+    xOk: false,
+    xUsername: null,
     accountsMatch: false,
     errors: [],
   };
@@ -376,8 +413,11 @@ async function verifyLogins(cookies) {
         const platforms = socialsRes.data?.platforms || socialsRes.data?.socials || socialsRes.data || [];
         if (Array.isArray(platforms)) {
           const igPlat = platforms.find((p) => p.platform === 'instagram');
-          const accounts = igPlat?.accounts || [];
-          report.igSocialAccount = accounts.find((a) => a.is_active) || accounts[0] || null;
+          const igAccounts = igPlat?.accounts || [];
+          report.igSocialAccount = igAccounts.find((a) => a.is_active) || igAccounts[0] || null;
+          const xPlat = platforms.find((p) => isXPlatform(p.platform));
+          const xAccounts = xPlat?.accounts || [];
+          report.xSocialAccount = xAccounts.find((a) => a.is_active) || xAccounts[0] || null;
         }
       } else {
         report.errors.push(
@@ -420,6 +460,22 @@ async function verifyLogins(cookies) {
     const a = String(report.igSocialAccount.username).replace(/^@+/, '').toLowerCase();
     const b = String(report.igUsername).replace(/^@+/, '').toLowerCase();
     report.accountsMatch = a === b;
+  }
+
+  if (cookies.xHeader) {
+    const hasAuthToken = /(?:^|;\s*)auth_token=[^;]+/.test(cookies.xHeader);
+    const hasCt0 = /(?:^|;\s*)ct0=[^;]+/.test(cookies.xHeader);
+    if (hasAuthToken && hasCt0) {
+      report.xOk = true;
+      const twidMatch = cookies.xHeader.match(/(?:^|;\s*)twid=[^;]*u(?:%3D|=)(\d+)/i);
+      report.xUsername = report.xSocialAccount?.username
+        ? String(report.xSocialAccount.username).replace(/^@+/, '')
+        : twidMatch
+        ? `id:${twidMatch[1]}`
+        : 'X-User';
+    } else {
+      report.errors.push('Cookie X (Twitter) tidak lengkap (butuh auth_token & ct0).');
+    }
   }
 
   return report;
@@ -506,7 +562,41 @@ function parseBreakInfo(payload, fallbackText = '') {
   };
 }
 
-async function fetchFollowTasks(prCookieHeader) {
+function extractNestedBreak(payload, platformKeys) {
+  const roots = [payload?.limits, payload?.breaks, payload?.cooldowns].filter((o) => o && typeof o === 'object');
+  for (const root of roots) {
+    for (const k of platformKeys) {
+      const obj = root[k];
+      if (obj && typeof obj === 'object' && obj.active !== false && obj.reached !== false) {
+        const parsed = parseBreakInfo(obj);
+        if (parsed.isBreak) return parsed;
+      }
+    }
+  }
+  return { isBreak: false, waitSec: 0, label: '' };
+}
+
+async function fetchPrTasksListByNet(prCookieHeader, netValue, maxPages = 6) {
+  const allRows = [];
+  let page = 1;
+  let pages = 1;
+  let ok = false;
+  while (page <= pages && page <= maxPages) {
+    const list = await prFetch(`/api/cabinet/tasks/list?sort=reward&p=${page}&net=${encodeURIComponent(netValue)}`, prCookieHeader);
+    if (!list.ok || !list.data?.ok) break;
+    ok = true;
+    allRows.push(...(list.data.list?.rows || []));
+    pages = Math.max(1, Number(list.data.list?.pages || 1));
+    page += 1;
+  }
+  return { ok, rows: allRows };
+}
+
+async function fetchPrTasks(prCookieHeader, opts = {}) {
+  const includeIg = opts.includeIg !== false;
+  const includeX = Boolean(opts.includeX);
+  const xMode = opts.xMode === 'follow' ? 'follow' : opts.xMode === 'off' ? 'off' : 'all';
+
   const cab = await prFetch('/api/cabinet/tasks', prCookieHeader);
   if (cab.status === 401) {
     const err = new Error('PR_LOGIN_REQUIRED');
@@ -518,21 +608,36 @@ async function fetchFollowTasks(prCookieHeader) {
   }
 
   const cabBreak = parseBreakInfo(cab.data);
+  const igBreakInfo = extractNestedBreak(cab.data, ['instagram', 'ig']);
+  const xBreakInfo = extractNestedBreak(cab.data, ['twitter', 'x']);
 
-  const allRows = [];
-  let page = 1;
-  let pages = 1;
-  while (page <= pages && page <= 10) {
-    const list = await prFetch(`/api/cabinet/tasks/list?sort=reward&p=${page}&net=instagram`, prCookieHeader);
-    if (!list.ok || !list.data?.ok) break;
-    allRows.push(...(list.data.list?.rows || []));
-    pages = Math.max(1, Number(list.data.list?.pages || 1));
-    page += 1;
+  const igTasks = [];
+  if (includeIg) {
+    const igRes = await fetchPrTasksListByNet(prCookieHeader, 'instagram', 10);
+    const seen = new Map();
+    for (const r of igRes.rows) {
+      if (r && r.id != null && !seen.has(r.id)) seen.set(r.id, r);
+    }
+    igTasks.push(...Array.from(seen.values()).filter(isFollowTask));
   }
 
-  const uniqueMap = new Map();
-  for (const r of allRows) {
-    if (r && r.id != null && !uniqueMap.has(r.id)) uniqueMap.set(r.id, r);
+  const xFollowTasks = [];
+  const xLikeTasks = [];
+  if (includeX && xMode !== 'off') {
+    let xRes = await fetchPrTasksListByNet(prCookieHeader, 'twitter', 8);
+    if (!xRes.ok || xRes.rows.length === 0) {
+      const xAlt = await fetchPrTasksListByNet(prCookieHeader, 'x', 8);
+      if (xAlt.rows.length > 0) xRes = xAlt;
+    }
+    const seenX = new Map();
+    for (const r of xRes.rows) {
+      if (r && r.id != null && !seenX.has(r.id)) seenX.set(r.id, r);
+    }
+    for (const t of seenX.values()) {
+      if (requiresScreenshotProof(t)) continue;
+      if (isXFollowTask(t)) xFollowTasks.push(t);
+      else if (xMode === 'all' && isXLikeTask(t)) xLikeTasks.push(t);
+    }
   }
 
   return {
@@ -540,7 +645,23 @@ async function fetchFollowTasks(prCookieHeader) {
     cooldownSec: cab.data.cooldown_sec || 5,
     today: cab.data.today || null,
     breakInfo: cabBreak,
-    tasks: Array.from(uniqueMap.values()).filter(isFollowTask),
+    igBreakInfo,
+    xBreakInfo,
+    igTasks,
+    xFollowTasks,
+    xLikeTasks,
+    tasks: [...igTasks, ...xFollowTasks, ...xLikeTasks],
+  };
+}
+
+async function fetchFollowTasks(prCookieHeader) {
+  const res = await fetchPrTasks(prCookieHeader, { includeIg: true, includeX: false });
+  return {
+    active: res.active,
+    cooldownSec: res.cooldownSec,
+    today: res.today,
+    breakInfo: res.breakInfo.isBreak ? res.breakInfo : res.igBreakInfo,
+    tasks: res.igTasks,
   };
 }
 
@@ -727,12 +848,14 @@ function loadProfileCookies(p) {
   const prRaw = readTrimmedFile(p.prFile);
   const vbRaw = readTrimmedFile(p.vbFile);
   const igRaw = readTrimmedFile(p.igFile);
+  const xRaw = p.xFile ? readTrimmedFile(p.xFile) : '';
   const proxyRaw = readTrimmedFile(p.proxyFile);
   const walletRaw = readTrimmedFile(p.walletFile);
   return {
     prRaw,
     vbRaw,
     igRaw,
+    xRaw,
     proxyRaw,
     walletRaw,
     proxy: parseProxyUrl(proxyRaw),
@@ -754,6 +877,12 @@ function loadProfileCookies(p) {
           (c) => !c.domain || c.domain.toLowerCase().includes('instagram.com')
         )
       : [],
+    xHeader: xRaw ? parseCookieHeader(xRaw, ['x.com', 'twitter.com']) : '',
+    xList: xRaw
+      ? parseCookieArray(xRaw, '.x.com').filter(
+          (c) => !c.domain || /(?:^|\.)(x|twitter)\.com$/i.test(String(c.domain).trim())
+        )
+      : [],
   };
 }
 
@@ -761,15 +890,32 @@ function getProfilePlatform(p) {
   return p?.state?.platform === 'vboost' ? 'vboost' : 'pr';
 }
 
+function getProfileXMode(p) {
+  const m = p?.state?.xMode;
+  if (m === 'off' || m === 'follow' || m === 'all') return m;
+  return 'all';
+}
+
+function isProfileXEnabled(p, cookies) {
+  return getProfilePlatform(p) === 'pr' && cookies.xList.length > 0 && getProfileXMode(p) !== 'off';
+}
+
 function getPlatformBadge(p) {
-  return getProfilePlatform(p) === 'vboost' ? '[VB]' : '[PR]';
+  if (getProfilePlatform(p) === 'vboost') return '[VB]';
+  const hasX = p?.xFile && fs.existsSync(p.xFile) && getProfileXMode(p) !== 'off';
+  const hasIg = p?.igFile && fs.existsSync(p.igFile);
+  if (hasX && hasIg) return '[PR+X]';
+  if (hasX) return '[X]';
+  return '[PR]';
 }
 
 function isProfileCookieReady(p, cookies) {
   if (getProfilePlatform(p) === 'vboost') {
     return Boolean(cookies.vbList.length > 0 && cookies.igList.length > 0);
   }
-  return Boolean(cookies.prHeader && cookies.igList.length > 0);
+  const hasIg = cookies.igList.length > 0;
+  const hasX = isProfileXEnabled(p, cookies);
+  return Boolean(cookies.prHeader && (hasIg || hasX));
 }
 
 // =============================================================================
@@ -1485,7 +1631,13 @@ async function startProfileSurfing(p) {
 async function getOrCreateProfilePage(p, cookies) {
   const signature = crypto
     .createHash('sha256')
-    .update(JSON.stringify({ c: cookies.igList.map((c) => `${c.name}=${c.value}`), px: cookies.proxyRaw }))
+    .update(
+      JSON.stringify({
+        c: cookies.igList.map((c) => `${c.name}=${c.value}`),
+        x: (cookies.xList || []).map((c) => `${c.name}=${c.value}`),
+        px: cookies.proxyRaw,
+      })
+    )
     .digest('hex');
 
   if (
@@ -1559,7 +1711,12 @@ async function getOrCreateProfilePage(p, cookies) {
     window.chrome = { runtime: {}, loadTimes: () => ({}), csi: () => ({}) };
   }, hwCores);
 
-  await context.addCookies(toPlaywrightCookies(cookies.igList, '.instagram.com'));
+  if (cookies.igList.length > 0) {
+    await context.addCookies(toPlaywrightCookies(cookies.igList, '.instagram.com'));
+  }
+  if (cookies.xList && cookies.xList.length > 0) {
+    await context.addCookies(buildXPlaywrightCookies(cookies.xList));
+  }
   const page = await context.newPage();
 
   p.context = context;
@@ -1999,6 +2156,260 @@ async function executeFollowAction(p, page, order) {
 }
 
 // =============================================================================
+// X (Twitter) Actions & Safety Detection (PR.Social Auto-Check)
+// =============================================================================
+
+function normalizeXTargetUrl(targetUrl, target, action = 'follow') {
+  const raw = String(targetUrl || '').trim();
+  if (raw) {
+    const withProto = raw.startsWith('http://') || raw.startsWith('https://') ? raw : `https://${raw.replace(/^\/+/, '')}`;
+    return withProto.replace(/^https?:\/\/(?:www\.|mobile\.)?twitter\.com\b/i, 'https://x.com');
+  }
+  const cleanHandle = String(target || '').trim().replace(/^@+/, '');
+  if (!cleanHandle) return '';
+  if (/^https?:\/\//i.test(cleanHandle)) {
+    return cleanHandle.replace(/^https?:\/\/(?:www\.|mobile\.)?twitter\.com\b/i, 'https://x.com');
+  }
+  return /^follow/i.test(action) ? `https://x.com/${cleanHandle}` : '';
+}
+
+function buildXPlaywrightCookies(xList) {
+  const base = toPlaywrightCookies(xList, '.x.com');
+  const mirrored = [];
+  for (const c of base) {
+    const dom = String(c.domain || '.x.com').toLowerCase();
+    if (/^(auth_token|ct0|twid)$/i.test(c.name)) {
+      if (dom.includes('twitter.com')) {
+        mirrored.push({ ...c, domain: '.x.com' });
+      } else if (dom.includes('x.com')) {
+        mirrored.push({ ...c, domain: '.twitter.com' });
+      }
+    }
+  }
+  return [...base, ...mirrored];
+}
+
+function extractXStatusId(url) {
+  const m = String(url || '').match(/\/status\/(\d+)/i);
+  return m ? m[1] : '';
+}
+
+async function detectXSecurityState(page) {
+  const url = (page.url() || '').toLowerCase();
+  if (/\/i\/flow\/login|\/login\b/.test(url)) {
+    return { blocked: true, code: 'X_LOGIN_REQUIRED', reason: 'Sesi cookies X (Twitter) kedaluwarsa (halaman login).' };
+  }
+  if (/\/account\/suspended/.test(url)) {
+    return { blocked: true, code: 'X_SUSPENDED', reason: 'Akun X (Twitter) ditangguhkan (suspended).' };
+  }
+  if (/\/account\/access/.test(url)) {
+    return { blocked: true, code: 'X_CHALLENGE_REQUIRED', reason: 'X (Twitter) meminta verifikasi / unlock akun.' };
+  }
+  const bodyText = await page.locator('body').innerText().catch(() => '');
+  if (/your account is suspended|account suspended|akun anda ditangguhkan/i.test(bodyText)) {
+    return { blocked: true, code: 'X_SUSPENDED', reason: 'Akun X (Twitter) ditangguhkan.' };
+  }
+  if (/unable to follow more people at this time|you are unable to follow|rate limit exceeded/i.test(bodyText)) {
+    return { blocked: true, code: 'X_ACTION_BLOCKED', reason: 'X (Twitter) membatasi follow/like sementara (rate limit).' };
+  }
+  const hasLoginForm = await page.locator('input[autocomplete="username"], a[href="/login"]').count().catch(() => 0);
+  if (hasLoginForm > 0 && /sign in to x|log in to x|masuk ke x/i.test(bodyText)) {
+    return { blocked: true, code: 'X_LOGIN_REQUIRED', reason: 'Form login X (Twitter) muncul. Perbarui /setx.' };
+  }
+  return { blocked: false, code: '', reason: '' };
+}
+
+async function gotoXWithRetry(p, page, targetUrl) {
+  const attempts = [
+    { waitUntil: 'domcontentloaded', timeout: 45000, label: 'domcontentloaded' },
+    { waitUntil: 'commit', timeout: 45000, label: 'commit (retry)' },
+  ];
+  let lastErr = null;
+  for (let i = 0; i < attempts.length; i++) {
+    const opt = attempts[i];
+    try {
+      await page.goto(targetUrl, { waitUntil: opt.waitUntil, timeout: opt.timeout });
+      if (opt.waitUntil === 'commit') {
+        await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+        await page.locator('[data-testid="primaryColumn"], main').first().waitFor({ state: 'visible', timeout: 20000 }).catch(() => {});
+      }
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!isNavTimeoutError(err) && i === 0) throw err;
+      const curUrl = (page.url() || '').toLowerCase();
+      const hasMain = await page.locator('[data-testid="primaryColumn"], main').first().isVisible().catch(() => false);
+      if ((curUrl.includes('x.com') || curUrl.includes('twitter.com')) && hasMain) {
+        await page.evaluate(() => window.stop()).catch(() => {});
+        log(`Halaman X sudah termuat meski ${opt.label} timeout, lanjut...`, p.name);
+        return;
+      }
+      if (i === 0) {
+        log(`Timeout membuka ${targetUrl} (${opt.label}), mencoba ulang...`, p.name);
+        await page.evaluate(() => window.stop()).catch(() => {});
+        await sleep(randomBetween(2000, 3200));
+      }
+    }
+  }
+  const timeoutErr = new Error(`Timeout membuka X (${targetUrl}) setelah ${attempts.length} percobaan.`);
+  timeoutErr.code = 'X_NAV_TIMEOUT';
+  timeoutErr.cause = lastErr;
+  throw timeoutErr;
+}
+
+async function executeXFollowAction(p, page, order) {
+  const targetUrl = normalizeXTargetUrl(order.target_url, order.target, 'follow');
+  if (!targetUrl) throw new Error('URL target profil X (Twitter) kosong.');
+
+  log(`[X] Membuka ${targetUrl}`, p.name);
+  await gotoXWithRetry(p, page, targetUrl);
+  await sleep(randomBetween(2800, 4400));
+
+  const sec = await detectXSecurityState(page);
+  if (sec.blocked) {
+    const err = new Error(sec.reason);
+    err.code = sec.code;
+    throw err;
+  }
+
+  const primary = page.locator('[data-testid="primaryColumn"]').first();
+  await primary.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+  const bodyText = await page.locator('body').innerText().catch(() => '');
+  if (/this account doesn'?t exist|account suspended|try searching for another/i.test(bodyText)) {
+    const err = new Error('Profil target X tidak tersedia / ditangguhkan.');
+    err.code = 'X_TARGET_UNAVAILABLE';
+    throw err;
+  }
+
+  // Strictly scope to primaryColumn (never sidebar "Who to follow")
+  const unfollowBtn = primary.locator('[data-testid="placementTracking"] [data-testid$="-unfollow"], [data-testid="placementTracking"] [data-testid$="-pending"]').first();
+  if (await unfollowBtn.isVisible().catch(() => false)) {
+    log('[X] Sudah mengikuti / pending.', p.name);
+    return;
+  }
+
+  const followCandidates = [
+    primary.locator('[data-testid="placementTracking"] [data-testid$="-follow"]').first(),
+    primary.locator('button[data-testid$="-follow"]').first(),
+    primary.locator('button[aria-label^="Follow @"], [role="button"][aria-label^="Follow @"]').first(),
+  ];
+
+  let followBtn = null;
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline && !followBtn) {
+    if (await unfollowBtn.isVisible().catch(() => false)) {
+      log('[X] Sudah mengikuti / pending.', p.name);
+      return;
+    }
+    for (const loc of followCandidates) {
+      if (await loc.isVisible().catch(() => false)) {
+        followBtn = loc;
+        break;
+      }
+    }
+    if (!followBtn) await sleep(600);
+  }
+
+  if (!followBtn) {
+    const err = new Error(`Tombol Follow X tidak ditemukan di ${page.url()}`);
+    err.code = 'X_FOLLOW_BTN_NOT_FOUND';
+    throw err;
+  }
+
+  await humanMoveAndClick(page, followBtn);
+
+  let settled = false;
+  for (let i = 0; i < 10; i++) {
+    await sleep(1000);
+    const postSec = await detectXSecurityState(page);
+    if (postSec.blocked) {
+      const err = new Error(postSec.reason);
+      err.code = postSec.code;
+      throw err;
+    }
+    if (await unfollowBtn.isVisible().catch(() => false)) {
+      settled = true;
+      break;
+    }
+    const stillUnf = await primary.locator('button[data-testid$="-unfollow"], button[data-testid$="-pending"]').first().isVisible().catch(() => false);
+    if (stillUnf) {
+      settled = true;
+      break;
+    }
+  }
+
+  if (!settled) {
+    const err = new Error('Klik Follow X belum berubah ke Following/Pending.');
+    err.code = 'X_FOLLOW_NOT_APPLIED';
+    throw err;
+  }
+  log('[X] Follow sukses dikonfirmasi di UI X!', p.name);
+}
+
+async function executeXLikeAction(p, page, order) {
+  const targetUrl = normalizeXTargetUrl(order.target_url, order.target, 'like');
+  if (!targetUrl) throw new Error('URL target postingan X (Twitter) kosong.');
+
+  log(`[X] Membuka post ${targetUrl}`, p.name);
+  await gotoXWithRetry(p, page, targetUrl);
+  await sleep(randomBetween(2800, 4400));
+
+  const sec = await detectXSecurityState(page);
+  if (sec.blocked) {
+    const err = new Error(sec.reason);
+    err.code = sec.code;
+    throw err;
+  }
+
+  const primary = page.locator('[data-testid="primaryColumn"]').first();
+  await primary.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+  const bodyText = await page.locator('body').innerText().catch(() => '');
+  if (/this page doesn'?t exist|this post was deleted|hmm\.\.\.this page doesn/i.test(bodyText)) {
+    const err = new Error('Postingan target X tidak tersedia / dihapus.');
+    err.code = 'X_TARGET_UNAVAILABLE';
+    throw err;
+  }
+
+  const statusId = extractXStatusId(targetUrl);
+  const article = statusId
+    ? primary.locator('article[data-testid="tweet"]').filter({ has: page.locator(`a[href*="/status/${statusId}"]`) }).first()
+    : primary.locator('article[data-testid="tweet"]').first();
+  await article.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+  const scope = (await article.isVisible().catch(() => false)) ? article : primary;
+
+  const unlikeBtn = scope.locator('[data-testid="unlike"]').first();
+  if (await unlikeBtn.isVisible().catch(() => false)) {
+    log('[X] Postingan sudah di-Like sebelumnya.', p.name);
+    return;
+  }
+
+  const likeBtn = scope.locator('[data-testid="like"]').first();
+  await likeBtn.waitFor({ state: 'visible', timeout: 15000 });
+  await humanMoveAndClick(page, likeBtn);
+
+  let liked = false;
+  for (let i = 0; i < 10; i++) {
+    await sleep(900);
+    const postSec = await detectXSecurityState(page);
+    if (postSec.blocked) {
+      const err = new Error(postSec.reason);
+      err.code = postSec.code;
+      throw err;
+    }
+    if (await unlikeBtn.isVisible().catch(() => false)) {
+      liked = true;
+      break;
+    }
+  }
+  if (!liked) {
+    const err = new Error('Klik Like X belum berubah menjadi aktif.');
+    err.code = 'X_LIKE_NOT_APPLIED';
+    throw err;
+  }
+  log('[X] Like sukses dikonfirmasi di UI X!', p.name);
+}
+
+// =============================================================================
 // Profile Registry & Persistence
 // =============================================================================
 
@@ -2010,6 +2421,7 @@ let isShuttingDown = false;
 function defaultProfileState() {
   return {
     platform: 'pr',
+    xMode: 'all',
     autoRunning: AUTO_START_ENV,
     autoWithdrawMin: 0,
     stats: {
@@ -2029,8 +2441,10 @@ function loadProfileState(stateFile) {
     if (fs.existsSync(stateFile)) {
       const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
       const def = defaultProfileState();
+      const xMode = parsed.xMode === 'off' || parsed.xMode === 'follow' || parsed.xMode === 'all' ? parsed.xMode : 'all';
       return {
         platform: parsed.platform === 'vboost' ? 'vboost' : 'pr',
+        xMode,
         autoRunning: typeof parsed.autoRunning === 'boolean' ? parsed.autoRunning : def.autoRunning,
         autoWithdrawMin: Number.isFinite(Number(parsed.autoWithdrawMin)) ? Number(parsed.autoWithdrawMin) : 0,
         stats: { ...def.stats, ...(parsed.stats || {}) },
@@ -2056,6 +2470,7 @@ function createProfileRunner(name, opts = {}) {
   const prFile = opts.prFile || path.join(dir, 'cookies-pr.json');
   const vbFile = opts.vbFile || path.join(dir, 'cookies-vboost.json');
   const igFile = opts.igFile || path.join(dir, 'cookies-instagram.json');
+  const xFile = opts.xFile || path.join(dir, 'cookies-x.json');
   const proxyFile = opts.proxyFile || path.join(dir, 'proxy.txt');
   const walletFile = opts.walletFile || path.join(dir, 'wallet.txt');
   const stateFile = opts.stateFile || path.join(dir, 'state.json');
@@ -2071,6 +2486,7 @@ function createProfileRunner(name, opts = {}) {
     prFile,
     vbFile,
     igFile,
+    xFile,
     proxyFile,
     walletFile,
     stateFile,
@@ -2084,6 +2500,8 @@ function createProfileRunner(name, opts = {}) {
     currentTaskLabel: 'Idle',
     consecutiveActionBlocked: 0,
     consecutiveNavTimeouts: 0,
+    breakUntil: { ig_follow: 0, x_follow: 0, x_like: 0 },
+    xPausedUntil: 0,
     stopRequested: false,
     withdrawInProgress: false,
     lastWdCheckAt: 0,
@@ -2797,9 +3215,13 @@ async function runProfileLoop(p) {
       continue;
     }
 
-    if (!cookies.prHeader || cookies.igList.length === 0) {
+    const hasIg = cookies.igList.length > 0;
+    const xMode = getProfileXMode(p);
+    const hasX = isProfileXEnabled(p, cookies) && Date.now() >= (p.xPausedUntil || 0);
+
+    if (!cookies.prHeader || (!hasIg && !isProfileXEnabled(p, cookies))) {
       p.currentTaskLabel = 'Menunggu cookies';
-      p.state.stats.lastError = 'cookies-pr.json / cookies-instagram.json belum diisi';
+      p.state.stats.lastError = 'cookies-pr.json & (cookies-instagram.json / cookies-x.json) belum diisi';
       await sleep(15000);
       continue;
     }
@@ -2808,16 +3230,32 @@ async function runProfileLoop(p) {
     let taskSucceeded = false;
 
     try {
-      p.currentTaskLabel = 'Scan antrean Follow...';
-      const queue = await fetchFollowTasks(cookies.prHeader);
+      p.currentTaskLabel = hasX && hasIg ? 'Scan IG + X...' : hasX ? 'Scan tugas X...' : 'Scan antrean Follow...';
+      const queue = await fetchPrTasks(cookies.prHeader, {
+        includeIg: hasIg,
+        includeX: hasX,
+        xMode,
+      });
 
-      if (queue.breakInfo?.isBreak && queue.breakInfo.waitSec >= 60) {
+      const now = Date.now();
+      if (!p.breakUntil) p.breakUntil = { ig_follow: 0, x_follow: 0, x_like: 0 };
+
+      if (queue.igBreakInfo?.isBreak && queue.igBreakInfo.waitSec >= 60) {
+        p.breakUntil.ig_follow = Math.max(p.breakUntil.ig_follow || 0, now + queue.igBreakInfo.waitSec * 1000);
+      }
+      if (queue.xBreakInfo?.isBreak && queue.xBreakInfo.waitSec >= 60) {
+        const until = now + queue.xBreakInfo.waitSec * 1000;
+        p.breakUntil.x_follow = Math.max(p.breakUntil.x_follow || 0, until);
+        p.breakUntil.x_like = Math.max(p.breakUntil.x_like || 0, until);
+      }
+      if (queue.breakInfo?.isBreak && queue.breakInfo.waitSec >= 60 && !hasX) {
         await runHumanBreakSession(p, cookies, queue.breakInfo.waitSec, queue.breakInfo.label);
         continue;
       }
 
-      if (queue.active && queue.active.platform !== 'instagram') {
-        const msg = `Ada tugas aktif non-Instagram (#${queue.active.order_id} ${queue.active.platform}). Selesaikan manual dulu.`;
+      const activeBucket = queue.active ? getTaskBucket(queue.active) : '';
+      if (queue.active && !activeBucket) {
+        const msg = `Ada tugas aktif non-supported (#${queue.active.order_id} ${queue.active.platform} ${queue.active.action}). Selesaikan manual dulu.`;
         log(msg, p.name);
         p.state.autoRunning = false;
         saveProfileState(p);
@@ -2827,32 +3265,71 @@ async function runProfileLoop(p) {
 
       let currentOrder = null;
 
-      if (queue.active && isFollowTask(queue.active)) {
-        log(`Melanjutkan tugas aktif Follow #${queue.active.order_id}`, p.name);
+      if (queue.active && activeBucket) {
+        log(`Melanjutkan tugas aktif ${getTaskDisplayLabel(queue.active)} #${queue.active.order_id}`, p.name);
         currentOrder = {
           ...queue.active,
+          bucket: activeBucket,
           reward: Number(queue.active.reward || 0),
           submit_after_sec: 5,
         };
       } else {
-        const now = Date.now();
-        const candidates = queue.tasks
-          .filter((t) => now >= (p.skippedUntil.get(t.id) || 0))
-          .sort((a, b) => Number(b.left || 0) - Number(a.left || 0));
+        const eligibleTasks = queue.tasks.filter((t) => {
+          const b = getTaskBucket(t);
+          if (!b) return false;
+          if (now < (p.skippedUntil.get(t.id) || 0)) return false;
+          if (now < (p.breakUntil[b] || 0)) return false;
+          return true;
+        });
+
+        const bucketRank = { x_follow: 3, ig_follow: 2, x_like: 1 };
+        const candidates = eligibleTasks.sort((a, b) => {
+          const rewDiff = Number(b.reward || 0) - Number(a.reward || 0);
+          if (Math.abs(rewDiff) > 0.00001) return rewDiff;
+          const rankDiff = (bucketRank[getTaskBucket(b)] || 0) - (bucketRank[getTaskBucket(a)] || 0);
+          if (rankDiff !== 0) return rankDiff;
+          return Number(b.left || 0) - Number(a.left || 0);
+        });
 
         if (candidates.length === 0) {
+          // Check if ALL active buckets are on hourly break
+          const activeBreaks = [];
+          if (hasIg && (p.breakUntil.ig_follow || 0) > now) activeBreaks.push(p.breakUntil.ig_follow - now);
+          if (hasX && (p.breakUntil.x_follow || 0) > now) activeBreaks.push(p.breakUntil.x_follow - now);
+          if (hasX && xMode === 'all' && (p.breakUntil.x_like || 0) > now) activeBreaks.push(p.breakUntil.x_like - now);
+          const allEnabledCount = (hasIg ? 1 : 0) + (hasX ? (xMode === 'all' ? 2 : 1) : 0);
+
+          if (allEnabledCount > 0 && activeBreaks.length >= allEnabledCount) {
+            const minWaitSec = Math.max(60, Math.ceil(Math.min(...activeBreaks) / 1000));
+            if (hasIg) {
+              await runHumanBreakSession(p, cookies, minWaitSec, 'HOURLY_LIMIT');
+            } else {
+              p.currentTaskLabel = `Break X (${Math.ceil(minWaitSec / 60)}m)`;
+              await notify(`⏳ [${p.name}] Semua antrean X limit. Menunggu ${Math.ceil(minWaitSec / 60)} menit lalu otomatis lanjut.`);
+              await interruptibleSleep(p, minWaitSec * 1000);
+            }
+            continue;
+          }
+
           p.currentTaskLabel = `Standby (${globalState.delaySec}d)`;
           await sleep(globalState.delaySec * 1000);
           continue;
         }
 
         const loginInfo = await verifyLogins(cookies);
-        const socialAccountId = loginInfo.igSocialAccount?.id;
+        let didFullBreak = false;
 
-        let didBreak = false;
-        for (const next of candidates.slice(0, 10)) {
+        for (const next of candidates.slice(0, 12)) {
           if (p.stopRequested || isShuttingDown) break;
-          log(`Mengambil Follow #${next.id} sisa=${next.left} reward=$${next.reward}`, p.name);
+          const bucket = getTaskBucket(next);
+          if (Date.now() < (p.breakUntil[bucket] || 0)) continue;
+          const isXTask = bucket === 'x_follow' || bucket === 'x_like';
+          const socialAccountId = isXTask
+            ? loginInfo.xSocialAccount?.id
+            : loginInfo.igSocialAccount?.id;
+          const label = getTaskDisplayLabel(next);
+
+          log(`Mengambil ${label} #${next.id} sisa=${next.left} reward=$${next.reward}`, p.name);
           const startRes = await prFetch(`/api/tasks/${next.id}/start`, cookies.prHeader, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -2860,9 +3337,18 @@ async function runProfileLoop(p) {
           });
 
           if (startRes.ok && startRes.data?.ok) {
+            const startedProof = startRes.data.task?.proof_type || startRes.data.proof_type || '';
+            if (startRes.data.need_screenshot === true || /^screenshot$/i.test(String(startedProof))) {
+              log(`Melewatkan ${label} #${next.id} karena butuh screenshot manual.`, p.name);
+              await cancelOrder(cookies.prHeader, next.id);
+              p.skippedUntil.set(next.id, Date.now() + 24 * 60 * 60 * 1000);
+              continue;
+            }
             currentOrder = {
               order_id: next.id,
-              action: FOLLOW_ONLY_ACTION,
+              bucket,
+              platform: isXTask ? 'x' : 'instagram',
+              action: bucket === 'x_like' ? 'like' : FOLLOW_ONLY_ACTION,
               target: next.target,
               target_url: startRes.data.target_url || startRes.data.task?.target_url,
               reward: Number(startRes.data.task?.worker_reward || next.reward || 0),
@@ -2873,13 +3359,27 @@ async function runProfileLoop(p) {
           }
 
           const code = startRes.data?.code || '';
-          log(`Gagal start #${next.id}: ${code || startRes.status} ${startRes.data?.error || ''}`, p.name);
+          log(`Gagal start ${label} #${next.id}: ${code || startRes.status} ${startRes.data?.error || ''}`, p.name);
 
           const startBreak = parseBreakInfo(startRes.data, startRes.rawText);
           if (startBreak.isBreak) {
-            didBreak = true;
-            await runHumanBreakSession(p, cookies, startBreak.waitSec, startBreak.label);
-            break;
+            p.breakUntil[bucket] = Date.now() + startBreak.waitSec * 1000;
+            const mins = Math.max(1, Math.ceil(startBreak.waitSec / 60));
+            const hasOtherReady = candidates.some((t) => {
+              const tb = getTaskBucket(t);
+              return tb && tb !== bucket && Date.now() >= (p.breakUntil[tb] || 0);
+            });
+            if (hasOtherReady) {
+              log(`${label} limit ${mins} menit — otomatis beralih ke antrean lain...`, p.name);
+              await notify(`⏳ [${p.name}] ${label} limit ${mins} menit — lanjut otomatis ke tugas lain.`);
+              continue;
+            }
+            if (!hasX && bucket === 'ig_follow') {
+              didFullBreak = true;
+              await runHumanBreakSession(p, cookies, startBreak.waitSec, startBreak.label);
+              break;
+            }
+            continue;
           }
 
           if (code === 'COOLDOWN') {
@@ -2889,11 +3389,9 @@ async function runProfileLoop(p) {
             continue;
           }
           if (code === 'DAILY_LIMIT') {
-            p.state.autoRunning = false;
-            saveProfileState(p);
-            await closeProfileContext(p);
-            await notify(`[${p.name}] Batas harian PR.Social tercapai. Profil dijeda otomatis.`, true);
-            break;
+            p.breakUntil[bucket] = Date.now() + 6 * 60 * 60 * 1000;
+            await notify(`[${p.name}] Batas harian ${label} tercapai (dijeda 6 jam untuk jenis ini).`);
+            continue;
           }
           if (RETRYABLE_START_CODES.has(code)) {
             p.skippedUntil.set(next.id, Date.now() + 2 * 60 * 1000);
@@ -2904,7 +3402,7 @@ async function runProfileLoop(p) {
         }
 
         if (!currentOrder) {
-          if (!didBreak && p.state.autoRunning) {
+          if (!didFullBreak && p.state.autoRunning) {
             p.currentTaskLabel = `Menunggu tugas (${globalState.delaySec}d)`;
             await sleep(globalState.delaySec * 1000);
           }
@@ -2912,20 +3410,29 @@ async function runProfileLoop(p) {
         }
       }
 
-      p.currentTaskLabel = `Follow #${currentOrder.order_id}`;
+      const orderBucket = currentOrder.bucket || getTaskBucket(currentOrder) || 'ig_follow';
+      const orderLabel = getTaskDisplayLabel({ platform: currentOrder.platform, action: currentOrder.action });
+      p.currentTaskLabel = `${orderLabel} #${currentOrder.order_id}`;
+
       try {
         const page = await getOrCreateProfilePage(p, cookies);
 
-        if (globalState.warmupEnabled && p.tasksUntilWarmup <= 0) {
+        if (orderBucket === 'ig_follow' && globalState.warmupEnabled && p.tasksUntilWarmup <= 0) {
           const reason = p.tasksSinceLaunch === 0 ? 'awal sesi' : 'sela tugas';
           await warmUpHomeFeed(p, page, reason);
           p.tasksUntilWarmup = nextWarmupInterval();
-          p.currentTaskLabel = `Follow #${currentOrder.order_id}`;
+          p.currentTaskLabel = `${orderLabel} #${currentOrder.order_id}`;
         }
 
-        await executeFollowAction(p, page, currentOrder);
+        if (orderBucket === 'x_follow') {
+          await executeXFollowAction(p, page, currentOrder);
+        } else if (orderBucket === 'x_like') {
+          await executeXLikeAction(p, page, currentOrder);
+        } else {
+          await executeFollowAction(p, page, currentOrder);
+        }
         p.tasksSinceLaunch += 1;
-        if (p.tasksUntilWarmup > 0) p.tasksUntilWarmup -= 1;
+        if (orderBucket === 'ig_follow' && p.tasksUntilWarmup > 0) p.tasksUntilWarmup -= 1;
 
         let waitMs = Math.max(3000, (currentOrder.submit_after_sec || 5) * 1000);
         if (currentOrder.send_after) {
@@ -2945,12 +3452,16 @@ async function runProfileLoop(p) {
           lastData = checkRes.data || {};
           if (lastData.approved || lastData.code === 'queued') {
             verified = true;
-            log(`Sukses #${currentOrder.order_id}: ${lastData.approved ? 'APPROVED' : 'QUEUED'}`, p.name);
+            log(`Sukses ${orderLabel} #${currentOrder.order_id}: ${lastData.approved ? 'APPROVED' : 'QUEUED'}`, p.name);
             break;
           }
           if (lastData.code === 'too_fast' || lastData.code === 'rechecking') {
             await sleep(Math.min((Number(lastData.wait || 6) + 1) * 1000, 15000));
             continue;
+          }
+          if (/screenshot/i.test(String(lastData.code || ''))) {
+            p.skippedUntil.set(currentOrder.order_id, Date.now() + 24 * 60 * 60 * 1000);
+            break;
           }
           break;
         }
@@ -2959,24 +3470,24 @@ async function runProfileLoop(p) {
         }
 
         taskSucceeded = true;
-        p.consecutiveActionBlocked = 0;
+        if (orderBucket === 'ig_follow') p.consecutiveActionBlocked = 0;
         p.state.stats.completed += 1;
         p.digestCompletedSince += 1;
         p.state.stats.earnedUsd += Number(currentOrder.reward || 0);
-        p.state.stats.lastTaskAt = `${nowTimeStr()} (#${currentOrder.order_id})`;
+        p.state.stats.lastTaskAt = `${nowTimeStr()} (${orderLabel} #${currentOrder.order_id})`;
         p.state.stats.lastError = null;
         saveProfileState(p);
 
         if (globalState.notifyEachTask) {
           await notify(
-            `✅ [${p.name}] #${currentOrder.order_id} Follow +$${Number(currentOrder.reward || 0).toFixed(4)} | Total: ${p.state.stats.completed} ($${p.state.stats.earnedUsd.toFixed(4)})`
+            `✅ [${p.name}] #${currentOrder.order_id} ${orderLabel} +$${Number(currentOrder.reward || 0).toFixed(4)} | Total: ${p.state.stats.completed} ($${p.state.stats.earnedUsd.toFixed(4)})`
           );
         }
         await checkAutoWithdrawAlert(p, cookies);
       } catch (taskErr) {
         const errCode = taskErr.code || '';
         const errMsg = taskErr.message || String(taskErr);
-        log(`Gagal #${currentOrder.order_id}: ${errCode ? `${errCode} - ` : ''}${errMsg}`, p.name);
+        log(`Gagal ${orderLabel} #${currentOrder.order_id}: ${errCode ? `${errCode} - ` : ''}${errMsg}`, p.name);
         p.state.stats.failed += 1;
         p.state.stats.lastError = errMsg.slice(0, 180);
         saveProfileState(p);
@@ -2985,7 +3496,20 @@ async function runProfileLoop(p) {
         const errorShot = await captureSafeScreenshot(p.page);
         await cancelOrder(cookies.prHeader, currentOrder.order_id);
 
-        if (errCode === 'IG_ACTION_BLOCKED') {
+        if (/^X_(LOGIN_REQUIRED|SUSPENDED|CHALLENGE_REQUIRED)$/i.test(errCode)) {
+          p.xPausedUntil = Date.now() + 24 * 60 * 60 * 1000;
+          await sendPhoto(
+            errorShot,
+            `🚨 [${p.name}] X (Twitter) dijeda (${errCode}) pada #${currentOrder.order_id}\n${errMsg}\nKirim /setx ${p.name} untuk perbarui cookies X.${hasIg ? ' Tugas IG tetap berjalan.' : ''}`,
+            true
+          );
+        } else if (errCode === 'X_ACTION_BLOCKED') {
+          p.breakUntil[orderBucket] = Date.now() + 45 * 60 * 1000;
+          await sendPhoto(
+            errorShot,
+            `⚠️ [${p.name}] X rate limit (${errCode}) pada ${orderLabel} #${currentOrder.order_id} — jeda X 45 menit.\n${errMsg}`
+          );
+        } else if (errCode === 'IG_ACTION_BLOCKED') {
           p.consecutiveActionBlocked += 1;
           await closeProfileContext(p);
           if (p.consecutiveActionBlocked >= MAX_CONSECUTIVE_ACTION_BLOCKED) {
@@ -3012,7 +3536,7 @@ async function runProfileLoop(p) {
             `🚨 [${p.name}] BERHENTI AMAN (${errCode}) pada #${currentOrder.order_id}\n${errMsg}\n\nCek akun IG lalu kirim /run ${p.name} jika sudah aman.`,
             true
           );
-        } else if (errCode === 'IG_NAV_TIMEOUT') {
+        } else if (errCode === 'IG_NAV_TIMEOUT' || errCode === 'X_NAV_TIMEOUT') {
           if ((p.consecutiveNavTimeouts || 0) >= 2) {
             log(`${p.consecutiveNavTimeouts}x timeout berturut-turut, mereset sesi browser...`, p.name);
             await closeProfileContext(p);
@@ -3021,11 +3545,11 @@ async function runProfileLoop(p) {
           if (errorShot) {
             await sendPhoto(
               errorShot,
-              `⚠️ [${p.name}] Timeout tugas #${currentOrder.order_id} (${errCode}) — lanjut tugas berikutnya.\n${errMsg}`
+              `⚠️ [${p.name}] Timeout ${orderLabel} #${currentOrder.order_id} (${errCode}) — lanjut tugas berikutnya.\n${errMsg}`
             );
           } else {
             await notify(
-              `⚠️ [${p.name}] Timeout tugas #${currentOrder.order_id} (${errCode}) — lanjut tugas berikutnya.\n${errMsg}`
+              `⚠️ [${p.name}] Timeout ${orderLabel} #${currentOrder.order_id} (${errCode}) — lanjut tugas berikutnya.\n${errMsg}`
             );
           }
           await sleep(6000);
@@ -3033,7 +3557,7 @@ async function runProfileLoop(p) {
           if (errorShot) {
             await sendPhoto(
               errorShot,
-              `⚠️ [${p.name}] Error tugas #${currentOrder.order_id}${errCode ? ` (${errCode})` : ''}\n${errMsg}`
+              `⚠️ [${p.name}] Error ${orderLabel} #${currentOrder.order_id}${errCode ? ` (${errCode})` : ''}\n${errMsg}`
             );
           }
           if (/target page, context or browser has been closed|browser has been closed/i.test(errMsg)) {
@@ -3525,23 +4049,34 @@ async function sendProfileBalance(p) {
 
   const check = await verifyLogins(cookies);
   let taskCountText = '-';
+  let xQueueText = '-';
+  const xMode = getProfileXMode(p);
   if (check.prOk) {
     try {
-      const q = await fetchFollowTasks(cookies.prHeader);
-      taskCountText = String(q.tasks.length);
+      const q = await fetchPrTasks(cookies.prHeader, {
+        includeIg: cookies.igList.length > 0,
+        includeX: isProfileXEnabled(p, cookies),
+        xMode,
+      });
+      taskCountText = String(q.igTasks.length);
+      if (isProfileXEnabled(p, cookies)) {
+        xQueueText = `Follow ${q.xFollowTasks.length} / Like ${q.xLikeTasks.length}`;
+      }
     } catch {
       taskCountText = 'error';
+      xQueueText = 'error';
     }
   }
   const wdMin = Number(p.state.autoWithdrawMin || 0);
   const lines = [
-    `[${p.name}] [PR] CEK AKUN & SALDO`,
+    `[${p.name}] ${getPlatformBadge(p)} CEK AKUN & SALDO`,
     `PR.Social: ${check.prOk ? `OK (@${check.prUser})` : 'GAGAL'}`,
     `Saldo: ${check.prBalance != null ? `$${check.prBalance}` : '-'} (Min WD: $${WITHDRAW_MIN_USD.toFixed(2)})`,
     `Wallet BEP20: ${maskWallet(cookies.walletRaw)}${wdMin >= WITHDRAW_MIN_USD ? ` | Reminder: $${wdMin.toFixed(2)}` : ''}`,
     `WD Terakhir: ${p.state.stats.lastWithdrawAt || '-'}`,
-    `Instagram: ${check.igOk ? `OK (@${check.igUsername})` : 'GAGAL'}`,
-    `Match: ${check.accountsMatch ? 'COCOK' : 'BELUM COCOK'} | Antrean Follow: ${taskCountText}`,
+    `Instagram: ${cookies.igList.length > 0 ? (check.igOk ? `OK (@${check.igUsername})` : 'GAGAL') : 'Belum diisi'}`,
+    `X (Twitter): ${cookies.xList.length > 0 ? (check.xOk ? `OK (@${check.xUsername})` : 'GAGAL') : 'Belum diisi (/setx)'} | Mode: ${xMode.toUpperCase()}`,
+    `Antrean IG Follow: ${taskCountText} | Antrean X: ${xQueueText}`,
     `Jaringan: ${maskProxy(cookies.proxyRaw)}`,
   ];
   if (check.errors.length > 0) {
@@ -3876,14 +4411,21 @@ async function handleTelegramUpdate(update) {
               ? p.prFile
               : awaitingInput.type === 'vb'
               ? p.vbFile
+              : awaitingInput.type === 'x'
+              ? p.xFile
               : p.igFile;
           writeSecureFile(target, content.trim());
-          if (awaitingInput.type === 'ig' || awaitingInput.type === 'vb') await closeProfileContext(p);
+          if (awaitingInput.type === 'ig' || awaitingInput.type === 'vb' || awaitingInput.type === 'x') {
+            p.xPausedUntil = 0;
+            await closeProfileContext(p);
+          }
           const lbl =
             awaitingInput.type === 'pr'
               ? 'PR.Social'
               : awaitingInput.type === 'vb'
               ? 'VBoost.io'
+              : awaitingInput.type === 'x'
+              ? 'X (Twitter)'
               : 'Instagram';
           awaitingInput = null;
           await notify(`Cookies ${lbl} untuk profil "${p.name}" tersimpan! Jalankan /check ${p.name}`, true);
@@ -3899,12 +4441,17 @@ async function handleTelegramUpdate(update) {
         writeSecureFile(def.vbFile, content.trim());
         await closeProfileContext(def);
         await notify(`cookies-vboost.json tersimpan ke profil "${def.name}".`, true);
+      } else if (def && (fname.includes('twitter') || /(?:^|[-_.])x(?:[-_.]|$)/.test(fname))) {
+        writeSecureFile(def.xFile, content.trim());
+        def.xPausedUntil = 0;
+        await closeProfileContext(def);
+        await notify(`cookies-x.json tersimpan ke profil "${def.name}".`, true);
       } else if (def && (fname.includes('ig') || fname.includes('instagram'))) {
         writeSecureFile(def.igFile, content.trim());
         await closeProfileContext(def);
         await notify(`cookies-instagram.json tersimpan ke profil "${def.name}".`, true);
       } else {
-        await notify('Kirim /setpr <nama>, /setvb <nama>, atau /setig <nama> dulu sebelum mengirim file cookie.');
+        await notify('Kirim /setpr <nama>, /setvb <nama>, /setig <nama>, atau /setx <nama> dulu sebelum mengirim file cookie.');
       }
     } catch (err) {
       await notify(`Gagal menyimpan file cookie: ${err.message}`);
@@ -3929,6 +4476,8 @@ async function handleTelegramUpdate(update) {
           ? ['pr.social']
           : awaitingInput.type === 'vb'
           ? ['vboost.io', 'vboost.ru']
+          : awaitingInput.type === 'x'
+          ? ['x.com', 'twitter.com']
           : ['instagram.com'];
       parseCookieHeader(text, allowedDomains);
       const target =
@@ -3936,14 +4485,21 @@ async function handleTelegramUpdate(update) {
           ? p.prFile
           : awaitingInput.type === 'vb'
           ? p.vbFile
+          : awaitingInput.type === 'x'
+          ? p.xFile
           : p.igFile;
       writeSecureFile(target, text);
-      if (awaitingInput.type === 'ig' || awaitingInput.type === 'vb') await closeProfileContext(p);
+      if (awaitingInput.type === 'ig' || awaitingInput.type === 'vb' || awaitingInput.type === 'x') {
+        p.xPausedUntil = 0;
+        await closeProfileContext(p);
+      }
       const lbl =
         awaitingInput.type === 'pr'
           ? 'PR.Social'
           : awaitingInput.type === 'vb'
           ? 'VBoost.io'
+          : awaitingInput.type === 'x'
+          ? 'X (Twitter)'
           : 'Instagram';
       awaitingInput = null;
       log(`Cookies ${lbl} diperbarui via Telegram.`, p.name);
@@ -4144,17 +4700,45 @@ async function handleTelegramUpdate(update) {
     }
     case '/setpr':
     case '/setvb':
-    case '/setig': {
+    case '/setig':
+    case '/setx': {
       const p = getProfileOrFirst(args[0]);
       if (!p) {
         await notify(`Profil "${args[0] || ''}" tidak ditemukan. Buat dulu dengan /addprofile nama atau /addvboost vb1`);
         break;
       }
-      const type = cmd === '/setpr' ? 'pr' : cmd === '/setvb' ? 'vb' : 'ig';
+      if (cmd === '/setx' && getProfilePlatform(p) === 'vboost') {
+        await notify(`Profil "${p.name}" adalah [VB] (VBoost). Tugas X (Twitter) saat ini khusus profil [PR] PR.Social.`);
+        break;
+      }
+      const type = cmd === '/setpr' ? 'pr' : cmd === '/setvb' ? 'vb' : cmd === '/setx' ? 'x' : 'ig';
       awaitingInput = { type, profile: p.name };
-      const fileName = type === 'pr' ? 'cookies-pr.json' : type === 'vb' ? 'cookies-vboost.json' : 'cookies-instagram.json';
+      const fileName =
+        type === 'pr'
+          ? 'cookies-pr.json'
+          : type === 'vb'
+          ? 'cookies-vboost.json'
+          : type === 'x'
+          ? 'cookies-x.json'
+          : 'cookies-instagram.json';
       await notify(
         `Kirim JSON array atau file ${fileName} untuk profil ${getPlatformBadge(p)} "${p.name}" sekarang (atau /cancel).`
+      );
+      break;
+    }
+    case '/xmode': {
+      const p = findProfileByToken(args[0]);
+      const mode = String(args[1] || '').toLowerCase();
+      if (!p || !/^(all|follow|off)$/.test(mode)) {
+        await notify('Gunakan: /xmode <nomor/nama> all|follow|off\n- all: Follow + Like X\n- follow: Follow X saja\n- off: Nonaktifkan X');
+        break;
+      }
+      p.state.xMode = mode;
+      p.xPausedUntil = 0;
+      saveProfileState(p);
+      await notify(
+        `Mode X (Twitter) profil "${p.name}" diubah ke: ${mode.toUpperCase()}${mode === 'all' ? ' (Follow + Like)' : mode === 'follow' ? ' (Follow saja)' : ' (Nonaktif)'}`,
+        true
       );
       break;
     }
@@ -4367,6 +4951,8 @@ async function handleTelegramUpdate(update) {
           '/setpr <nomor/nama> - Set cookies PR.Social',
           '/setvb <nomor/nama> - Set cookies VBoost.io',
           '/setig <nomor/nama> - Set cookies IG profil',
+          '/setx <nomor/nama> - Set cookies X (Twitter) profil PR',
+          '/xmode <nomor/nama> all|follow|off - Mode tugas X',
           '/setproxy <nomor/nama> http://user:pass@ip:port',
           '/run 1 3  atau  /run 1,2,4  atau  /run 1-3',
           '/stop [nomor/nama/all] - Jeda akun terpilih / semua',
