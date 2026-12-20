@@ -1793,15 +1793,141 @@ async function runHumanBreakSession(p, cookies, waitSec, reason = 'HOURLY_LIMIT'
   }
 }
 
+function isNavTimeoutError(err) {
+  const msg = String(err?.message || err || '');
+  return /timeout.*exceeded|net::err_timed_out|net::err_connection_timed_out|net::err_connection_reset|net::err_aborted/i.test(msg);
+}
+
+function extractIgUsernameSlug(targetUrl) {
+  try {
+    const u = new URL(targetUrl);
+    const parts = u.pathname.split('/').filter(Boolean);
+    return (parts[0] || '').toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+async function isExpectedIgPageReady(page, expectedSlug) {
+  const curUrl = (page.url() || '').toLowerCase();
+  if (!curUrl.includes('instagram.com')) return false;
+  if (/\/accounts\/login|\/challenge|\/accounts\/suspended/i.test(curUrl)) return true;
+  if (expectedSlug && !curUrl.includes(`/${expectedSlug}`)) return false;
+  return await page
+    .locator('header, main, input[name="username"], input[name="password"]')
+    .first()
+    .isVisible()
+    .catch(() => false);
+}
+
+async function gotoInstagramWithRetry(p, page, targetUrl) {
+  const expectedSlug = extractIgUsernameSlug(targetUrl);
+  const attempts = [
+    { waitUntil: 'domcontentloaded', timeout: 45000, label: 'domcontentloaded' },
+    { waitUntil: 'commit', timeout: 45000, label: 'commit (retry)' },
+  ];
+
+  let lastErr = null;
+  for (let i = 0; i < attempts.length; i++) {
+    const opt = attempts[i];
+    try {
+      await page.goto(targetUrl, { waitUntil: opt.waitUntil, timeout: opt.timeout });
+      if (opt.waitUntil === 'commit') {
+        await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+        await page
+          .locator('header, main, input[name="username"], input[name="password"]')
+          .first()
+          .waitFor({ state: 'visible', timeout: 20000 })
+          .catch(() => {});
+        const ready = await isExpectedIgPageReady(page, expectedSlug);
+        if (!ready) {
+          throw new Error(`Halaman Instagram tidak kunjung selesai dimuat (${targetUrl}).`);
+        }
+      }
+      p.consecutiveNavTimeouts = 0;
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!isNavTimeoutError(err) && i === 0) throw err;
+
+      // If the expected Instagram page already rendered even though domcontentloaded stalled, continue
+      if (await isExpectedIgPageReady(page, expectedSlug)) {
+        await page.evaluate(() => window.stop()).catch(() => {});
+        p.consecutiveNavTimeouts = 0;
+        log(`Halaman sudah termuat meski ${opt.label} timeout, lanjut...`, p.name);
+        return;
+      }
+
+      if (i === 0) {
+        log(`Timeout membuka ${targetUrl} (${opt.label}), mencoba ulang dengan mode ringan...`, p.name);
+        await page.evaluate(() => window.stop()).catch(() => {});
+        await sleep(randomBetween(2000, 3200));
+      }
+    }
+  }
+
+  p.consecutiveNavTimeouts = (p.consecutiveNavTimeouts || 0) + 1;
+  const timeoutErr = new Error(
+    `Timeout membuka Instagram (${targetUrl}) setelah ${attempts.length} percobaan. Koneksi lambat/proxy tersendat.`
+  );
+  timeoutErr.code = 'IG_NAV_TIMEOUT';
+  timeoutErr.cause = lastErr;
+  throw timeoutErr;
+}
+
+const FOLLOW_BTN_TEXT_RE = /^\s*(Follow|Follow Back|Following|Requested|Ikuti|Ikuti Balik|Mengikuti|Diminta)\s*$/i;
+const IG_NON_PROFILE_PATH_RE = /^\/(p|reel|reels|tv|stories|explore|direct|accounts)\b/i;
+
+function isNonProfileIgUrl(url) {
+  try {
+    const u = new URL(url);
+    return IG_NON_PROFILE_PATH_RE.test(u.pathname || '');
+  } catch {
+    return false;
+  }
+}
+
+async function findFollowButtonLocator(page, timeoutMs = 18000) {
+  const headerLoc = page
+    .locator('header button, header [role="button"], button._aswp')
+    .filter({ hasText: FOLLOW_BTN_TEXT_RE })
+    .first();
+  const fallbackLoc = page
+    .locator('main button, main [role="button"]')
+    .filter({ hasText: FOLLOW_BTN_TEXT_RE })
+    .first();
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await headerLoc.isVisible().catch(() => false)) {
+      return headerLoc;
+    }
+    if (await fallbackLoc.isVisible().catch(() => false)) {
+      return fallbackLoc;
+    }
+    await sleep(600);
+  }
+  const err = new Error(
+    `Tombol Follow tidak ditemukan di ${page.url() || 'halaman IG'} (timeout ${Math.round(timeoutMs / 1000)}d).`
+  );
+  err.code = 'IG_FOLLOW_BTN_NOT_FOUND';
+  throw err;
+}
+
 async function executeFollowAction(p, page, order) {
   const targetUrl = normalizeIgTargetUrl(order.target_url, order.target);
   if (!targetUrl) throw new Error('URL target Instagram kosong.');
   if (order.action !== FOLLOW_ONLY_ACTION) {
     throw new Error(`Hanya tugas Follow yang didukung (ditemukan: ${order.action}).`);
   }
+  if (isNonProfileIgUrl(targetUrl)) {
+    const err = new Error(`URL target bukan halaman profil Instagram: ${targetUrl}`);
+    err.code = 'IG_NOT_PROFILE_URL';
+    throw err;
+  }
 
   log(`Membuka ${targetUrl}`, p.name);
-  await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+  await gotoInstagramWithRetry(p, page, targetUrl);
   await sleep(randomBetween(3000, 4800));
   await page.mouse.wheel(0, randomBetween(80, 220)).catch(() => {});
   await sleep(randomBetween(600, 1200));
@@ -1813,8 +1939,14 @@ async function executeFollowAction(p, page, order) {
     throw err;
   }
 
+  if (isNonProfileIgUrl(page.url())) {
+    const err = new Error(`URL Instagram mengarah ke non-profil (${page.url()}), bukan tugas Follow profil.`);
+    err.code = 'IG_NOT_PROFILE_URL';
+    throw err;
+  }
+
   const bodyText = await page.locator('body').innerText().catch(() => '');
-  if (/sorry, this page isn'?t available|halaman ini tidak tersedia/i.test(bodyText)) {
+  if (/sorry, this page isn'?t available|profile isn'?t available|link you followed may be broken|account has been suspended|halaman ini tidak tersedia|akun ini ditangguhkan/i.test(bodyText)) {
     const err = new Error('Halaman target Instagram tidak tersedia / dihapus.');
     err.code = 'IG_TARGET_UNAVAILABLE';
     throw err;
@@ -1828,14 +1960,7 @@ async function executeFollowAction(p, page, order) {
     throw err;
   }
 
-  const followBtn = page
-    .locator('header button, main section button, button._aswp')
-    .filter({
-      hasText: /^\s*(Follow|Follow Back|Following|Requested|Ikuti|Ikuti Balik|Mengikuti|Diminta)\s*$/i,
-    })
-    .first();
-
-  await followBtn.waitFor({ state: 'visible', timeout: 12000 });
+  const followBtn = await findFollowButtonLocator(page, 18000);
   const beforeText = (await followBtn.innerText().catch(() => '')).trim();
   let afterText = beforeText;
 
@@ -1851,7 +1976,7 @@ async function executeFollowAction(p, page, order) {
       }
       const btnTexts = await page
         .evaluate(() =>
-          Array.from(document.querySelectorAll('header button, main section button, button._aswp'))
+          Array.from(document.querySelectorAll('header button, header [role="button"], main button, main [role="button"], button._aswp'))
             .filter((el) => el.offsetParent !== null)
             .map((el) => (el.innerText || '').trim())
         )
@@ -1958,6 +2083,7 @@ function createProfileRunner(name, opts = {}) {
     tasksUntilWarmup: 0,
     currentTaskLabel: 'Idle',
     consecutiveActionBlocked: 0,
+    consecutiveNavTimeouts: 0,
     stopRequested: false,
     withdrawInProgress: false,
     lastWdCheckAt: 0,
@@ -2158,16 +2284,26 @@ function parseVboostInProgressInfo(cardText) {
   const t = String(cardText || '');
   const rewardMatch = t.match(/\$([\d.,]+)/);
   const reward = rewardMatch ? Number(rewardMatch[1].replace(',', '.')) : 0;
+
+  let actionType = '';
+  const actionMatch = t.match(/(?:^|\n)[^\w\n]*(Follow|Like comment|Like|Report|View|Comment)\s*·\s*\$/i);
+  if (actionMatch) {
+    actionType = actionMatch[1].trim().toLowerCase();
+  }
+
   let username = '';
   const lines = t
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean);
   for (let i = 0; i < lines.length; i++) {
-    if (/^Follow\b/i.test(lines[i]) && i > 0) {
+    if (/(?:^|[^\w])(Follow|Like comment|Like|Report|View|Comment)\b/i.test(lines[i]) && /\$|·/.test(lines[i]) && i > 0) {
       for (let j = i - 1; j >= 0; j--) {
         const cand = lines[j].replace(/^@+/, '').trim();
-        if (/^[a-zA-Z0-9._]{2,30}$/.test(cand) && !/^(in|progress|follow|start|hide|report|cancel)$/i.test(cand)) {
+        if (
+          /^[a-zA-Z0-9._]{2,30}$/.test(cand) &&
+          !/^(in|progress|follow|like|view|comment|start|hide|report|cancel|settings|account)$/i.test(cand)
+        ) {
           username = cand;
           break;
         }
@@ -2175,7 +2311,25 @@ function parseVboostInProgressInfo(cardText) {
       if (username) break;
     }
   }
-  return { username, reward: Number.isFinite(reward) ? reward : 0 };
+  // Secondary fallback: line right before "Follow" even without price separator
+  if (!username) {
+    for (let i = 0; i < lines.length; i++) {
+      if (/(?:^|[^\w])Follow\b/i.test(lines[i]) && i > 0) {
+        for (let j = i - 1; j >= 0; j--) {
+          const cand = lines[j].replace(/^@+/, '').trim();
+          if (
+            /^[a-zA-Z0-9._]{2,30}$/.test(cand) &&
+            !/^(in|progress|follow|like|view|comment|start|hide|report|cancel|settings|account)$/i.test(cand)
+          ) {
+            username = cand;
+            break;
+          }
+        }
+        if (username) break;
+      }
+    }
+  }
+  return { username, actionType, reward: Number.isFinite(reward) ? reward : 0 };
 }
 
 async function cancelVboostInProgress(page) {
@@ -2299,8 +2453,8 @@ async function runVboostProfileCycle(p, cookies) {
   if (!hasInProgress) {
     // Strictly select the "Follow (N)" pill filter (matches screenshot 1)
     const followPill = page
-      .locator('button, [role="tab"], a')
-      .filter({ hasText: /^\s*(?:\S+\s+)?Follow\s*\(\d+\)\s*$/i })
+      .locator('button, [role="tab"], [role="button"], a')
+      .filter({ hasText: /Follow\s*\(\d+\)/i })
       .first();
     if (await followPill.isVisible().catch(() => false)) {
       await followPill.click({ timeout: 6000 }).catch(() => {});
@@ -2365,11 +2519,19 @@ async function runVboostProfileCycle(p, cookies) {
     }
   }
 
-  // Extract username & reward from the In progress section text
+  // Extract username, actionType & reward from the In progress section text
   const fullText = await page.locator('body').innerText().catch(() => '');
   const inProgSection = fullText.match(/In progress[\s\S]{0,600}/i)?.[0] || fullText;
   const taskInfo = parseVboostInProgressInfo(inProgSection);
-  const taskLabel = taskInfo.username ? `@${taskInfo.username}` : 'target';
+  if (taskInfo.actionType && taskInfo.actionType !== 'follow') {
+    log(`[VB] Tugas In progress bukan Follow (${taskInfo.actionType}), membatalkan...`, p.name);
+    await cancelVboostInProgress(page);
+    await notify(`ℹ️ [${p.name}] [VB] Tugas "${taskInfo.actionType}" dibatalkan otomatis (mode Follow-only).`);
+    await sleep(randomBetween(2000, 3500));
+    return;
+  }
+  let taskUsername = taskInfo.username;
+  let taskLabel = taskUsername ? `@${taskUsername}` : 'target';
   const taskReward = Number(taskInfo.reward || 0);
 
   // Periodic warm-up scroll on this profile's separate IG account
@@ -2418,11 +2580,20 @@ async function runVboostProfileCycle(p, cookies) {
       }
     }
 
-    if (!targetUrl && taskInfo.username) {
-      targetUrl = `https://www.instagram.com/${taskInfo.username}/`;
+    if (!targetUrl && taskUsername) {
+      targetUrl = `https://www.instagram.com/${taskUsername}/`;
       igPage = await page.context().newPage();
       igPage.setDefaultTimeout(25000);
       openedPopup = true;
+    }
+
+    if (!taskUsername && targetUrl && !isNonProfileIgUrl(targetUrl)) {
+      const slug = extractIgUsernameSlug(targetUrl);
+      if (slug) {
+        taskUsername = slug;
+        taskLabel = `@${slug}`;
+        p.currentTaskLabel = `[VB] Follow ${taskLabel}...`;
+      }
     }
 
     if (!igPage || !targetUrl || !/instagram\.com/i.test(targetUrl)) {
@@ -2435,11 +2606,19 @@ async function runVboostProfileCycle(p, cookies) {
       return;
     }
 
+    if (isNonProfileIgUrl(targetUrl)) {
+      log(`[VB] Target bukan profil Instagram (${targetUrl}), membatalkan tugas...`, p.name);
+      await cancelVboostInProgress(page);
+      await notify(`ℹ️ [${p.name}] [VB] Tugas dibatalkan karena target bukan profil IG: ${targetUrl}`);
+      await sleep(randomBetween(2000, 3500));
+      return;
+    }
+
     // 2. Execute Follow + security/action-block checks
     await executeFollowAction(p, igPage, {
       action: FOLLOW_ONLY_ACTION,
       target_url: targetUrl,
-      target: taskInfo.username || '',
+      target: taskUsername || '',
     });
 
     // 3. Wait for button state to show "Following" / "Requested", scroll to top, take real proof screenshot
@@ -2554,6 +2733,17 @@ async function runVboostProfileCycle(p, cookies) {
         `🚨 [${p.name}] [VB] BERHENTI AMAN (${errCode}) pada ${taskLabel}:\n${errMsg}`,
         true
       );
+    } else if (errCode === 'IG_NAV_TIMEOUT') {
+      if ((p.consecutiveNavTimeouts || 0) >= 2) {
+        log(`[VB] ${p.consecutiveNavTimeouts}x timeout berturut-turut, mereset sesi browser...`, p.name);
+        await closeProfileContext(p);
+        p.consecutiveNavTimeouts = 0;
+      }
+      await sendPhoto(
+        errShot,
+        `⚠️ [${p.name}] [VB] Timeout membuka IG (${taskLabel}) — tugas dibatalkan, lanjut tugas berikutnya.\n${errMsg}`
+      );
+      await sleep(6000);
     } else if (errShot) {
       await sendPhoto(errShot, `⚠️ [${p.name}] [VB] Error tugas ${taskLabel} (dibatalkan):\n${errMsg}`);
     }
@@ -2822,6 +3012,23 @@ async function runProfileLoop(p) {
             `🚨 [${p.name}] BERHENTI AMAN (${errCode}) pada #${currentOrder.order_id}\n${errMsg}\n\nCek akun IG lalu kirim /run ${p.name} jika sudah aman.`,
             true
           );
+        } else if (errCode === 'IG_NAV_TIMEOUT') {
+          if ((p.consecutiveNavTimeouts || 0) >= 2) {
+            log(`${p.consecutiveNavTimeouts}x timeout berturut-turut, mereset sesi browser...`, p.name);
+            await closeProfileContext(p);
+            p.consecutiveNavTimeouts = 0;
+          }
+          if (errorShot) {
+            await sendPhoto(
+              errorShot,
+              `⚠️ [${p.name}] Timeout tugas #${currentOrder.order_id} (${errCode}) — lanjut tugas berikutnya.\n${errMsg}`
+            );
+          } else {
+            await notify(
+              `⚠️ [${p.name}] Timeout tugas #${currentOrder.order_id} (${errCode}) — lanjut tugas berikutnya.\n${errMsg}`
+            );
+          }
+          await sleep(6000);
         } else {
           if (errorShot) {
             await sendPhoto(
